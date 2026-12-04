@@ -382,3 +382,58 @@ fn an_unmatched_tool_result_gets_its_own_call_instead_of_call_zero() {
     // The pending real call is still in flight and still findable.
     assert_eq!(run.take_pending_tool_call("call-1"), Some(real_call));
 }
+
+#[tokio::test]
+async fn spawn_agent_done_carries_the_last_calls_usage_not_the_run_total() {
+    let _run_print_guard = crate::tests::fake_model::run_print_guard::acquire();
+
+    let usage = |input_tokens, output_tokens| {
+        let mut usage = rig::completion::Usage::default();
+        usage.input_tokens = Some(input_tokens);
+        usage.output_tokens = Some(output_tokens);
+        usage
+    };
+    let model = MockCompletionModel::from_stream_turns(vec![
+        vec![
+            MockStreamEvent::tool_call("call-1", "echo", serde_json::json!({ "text": "alpha" })),
+            MockStreamEvent::final_response(usage(1000, 10)),
+        ],
+        vec![
+            MockStreamEvent::text("done".to_string()),
+            MockStreamEvent::final_response(usage(1100, 20)),
+        ],
+    ]);
+    let agent = AgentBuilder::new(model)
+        .tool(EchoTool)
+        .default_max_turns(2)
+        .build();
+
+    let mut runner = crate::agent::runner::spawn_agent(
+        agent,
+        crate::agent::runner::UserPrompt::text("please echo"),
+        Vec::new(),
+        RetryConfig::default(),
+        #[cfg(feature = "hooks")]
+        None,
+    );
+
+    let mut done = None;
+    while let Some(event) = runner.event_rx.recv().await {
+        match event {
+            AgentEvent::Done {
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                done = Some((input_tokens, output_tokens));
+                break;
+            }
+            AgentEvent::Error(e) => panic!("agent error: {e}"),
+            _ => {}
+        }
+    }
+
+    // The context meter anchors to `Done`: it must be the last request's
+    // prompt (1100), not the 2100 sum over both requests.
+    assert_eq!(done, Some((1100, 20)));
+}

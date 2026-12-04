@@ -425,7 +425,12 @@ pub fn spawn_agent(
             if !res.messages.is_empty() {
                 conversation.extend(res.messages.iter().cloned());
             }
-            let usage = res.usage();
+            // `res.usage()` sums every model call of the run. `Done` anchors the
+            // context meter, which needs the last request's prompt size.
+            let usage = res
+                .completion_calls()
+                .last()
+                .map_or_else(|| res.usage(), |call| call.usage);
 
             if !res.output().is_empty() {
                 #[cfg(feature = "hooks")]
