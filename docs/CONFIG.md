@@ -1033,6 +1033,24 @@ ACP server configs (in `acp_servers`) support two transport types:
 When `--acp` is passed without `--acp-host`, zerostack runs in stdio mode
 (the editor spawns it as a subprocess). With `--acp-host`, it listens on TCP.
 
+### ACP protocol coverage
+
+| Capability              | Behaviour |
+| ----------------------- | --------- |
+| `session/new`           | New in-memory session; MCP servers from the request are connected. |
+| `session/prompt`        | Streams tokens, reasoning, tool calls and results back as `session/update`. |
+| `session/cancel`        | Aborts the run and answers the prompt with the `cancelled` stop reason. A cancelled turn is not recorded in the history. |
+| `session/request_permission` | Every `Ask` verdict from the permission checker is forwarded to the client as a permission request (`allow once` / `allow always` / `reject`). A failed or cancelled request denies the tool. |
+| `session/load`          | Replays a session's conversation, either one created by this process or one stored in `$XDG_DATA_HOME/zerostack/sessions/`. |
+| `session/list`          | Reports live sessions first, then up to 100 stored sessions (filtered by `cwd` when given). |
+| `session/close`         | Drops the session from memory. |
+| `session/delete`        | Drops it from memory and removes its stored JSON file. |
+
+ACP-created sessions live in memory only: they are not written to
+`$XDG_DATA_HOME/zerostack/sessions/`, so they disappear when the server exits.
+Sessions started from the TUI (or with `--resume`) do persist, and `session/list`
+and `session/load` see them.
+
 ## TOML configuration
 
 Within each search directory, zerostack picks the first existing file in
