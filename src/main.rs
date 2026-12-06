@@ -120,9 +120,12 @@ async fn run() -> anyhow::Result<()> {
         startup::Startup::init(cli, cfg, is_first_startup, version_changed, is_interactive).await?;
     tracing::debug!("startup: init took {:?}", phase_start.elapsed());
 
-    // ACP mode: serve and exit before feature init
+    // ACP mode: run the headless part of feature init (subagents, tool
+    // settings), then serve and exit. The UI-side setup (TUI permission
+    // checker, status signals, pricing) does not apply to ACP.
     #[cfg(feature = "acp")]
     if startup.cli.acp_enabled {
+        startup.init_headless_features();
         return extras::acp::serve(startup.cli, startup.cfg, startup.context).await;
     }
 

@@ -102,3 +102,70 @@ fn ctrl_right_jumps_to_next_word_end() {
     editor.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
     assert_eq!(editor.cursor, 11); // end of buffer
 }
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn alt(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+}
+
+/// Ctrl-U kills from the line start to the cursor, which is a BYTE offset:
+/// slicing by chars used to keep/kill the wrong text with multi-byte input.
+#[test]
+fn ctrl_u_kills_before_cursor_with_multibyte_text() {
+    let mut editor = InputEditor::new();
+    type_str(&mut editor, "héllo wörld");
+    // Cursor after "héllo " (7 bytes, 6 chars).
+    editor.set_cursor("héllo ".len());
+    editor.handle_key(ctrl('u'));
+    assert_eq!(editor.buffer.as_str(), "wörld");
+    assert_eq!(editor.cursor, 0);
+    // The killed text is yankable verbatim.
+    editor.set_cursor(editor.buffer.len());
+    editor.handle_key(ctrl('y'));
+    assert_eq!(editor.buffer.as_str(), "wörldhéllo ");
+    assert_eq!(editor.cursor, editor.buffer.len());
+}
+
+/// Ctrl-K kills from the cursor to the end, by bytes.
+#[test]
+fn ctrl_k_kills_after_cursor_with_multibyte_text() {
+    let mut editor = InputEditor::new();
+    type_str(&mut editor, "日本語 text");
+    editor.set_cursor("日本語".len());
+    editor.handle_key(ctrl('k'));
+    assert_eq!(editor.buffer.as_str(), "日本語");
+    assert_eq!(editor.cursor, "日本語".len());
+    editor.handle_key(ctrl('a'));
+    editor.handle_key(ctrl('y'));
+    assert_eq!(editor.buffer.as_str(), " text日本語");
+}
+
+/// Alt-Y replaces the just-yanked text (a byte count) with the previous kill.
+#[test]
+fn alt_y_cycles_kill_ring_with_multibyte_text() {
+    let mut editor = InputEditor::new();
+    type_str(&mut editor, "ünï");
+    editor.handle_key(ctrl('u')); // kill ring: ["ünï"]
+    type_str(&mut editor, "çø");
+    editor.handle_key(ctrl('u')); // kill ring: ["çø", "ünï"]
+    type_str(&mut editor, "→ ");
+    editor.handle_key(ctrl('y'));
+    assert_eq!(editor.buffer.as_str(), "→ çø");
+    editor.handle_key(alt('y'));
+    assert_eq!(editor.buffer.as_str(), "→ ünï");
+    assert_eq!(editor.cursor, editor.buffer.len());
+}
+
+/// Ctrl-D deletes the char under the cursor (also when multi-byte).
+#[test]
+fn ctrl_d_deletes_forward() {
+    let mut editor = InputEditor::new();
+    type_str(&mut editor, "äbc");
+    editor.handle_key(ctrl('a'));
+    editor.handle_key(ctrl('d'));
+    assert_eq!(editor.buffer.as_str(), "bc");
+    assert_eq!(editor.cursor, 0);
+}

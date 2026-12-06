@@ -347,14 +347,17 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
         )),
         dynamic_tool(write_tool),
         dynamic_tool(edit_tool),
-        dynamic_tool(tools::BashTool::new(
-            permission.clone(),
-            ask_tx.clone(),
-            sandbox.clone(),
-            max_bash_output_lines,
-            #[cfg(feature = "rtk")]
-            rtk,
-        )),
+        dynamic_tool(
+            tools::BashTool::new(
+                permission.clone(),
+                ask_tx.clone(),
+                sandbox.clone(),
+                max_bash_output_lines,
+                #[cfg(feature = "rtk")]
+                rtk,
+            )
+            .with_default_timeout_secs(cfg.resolve_bash_timeout_secs()),
+        ),
         dynamic_tool(tools::GrepTool::new(
             permission.clone(),
             ask_tx.clone(),

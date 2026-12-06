@@ -346,19 +346,12 @@ impl Engine {
                 }
                 AgentEvent::Done {
                     response,
-                    input_tokens,
-                    output_tokens,
-                    cached_input_tokens,
-                    cache_creation_input_tokens,
+                    last_call,
                 } => {
-                    usage = TurnUsage {
-                        input_tokens,
-                        output_tokens,
-                        cached_input_tokens,
-                        cache_creation_input_tokens,
-                    };
+                    // `usage` already holds the per-call sum (every call's
+                    // `CompletionCall`); Done adds nothing to the totals.
                     final_response = response.to_string();
-                    self.finish_turn(&response, usage).await;
+                    self.finish_turn(&response, last_call).await;
                     break;
                 }
                 AgentEvent::Error(e) => {
@@ -378,48 +371,24 @@ impl Engine {
         Ok((final_response, usage))
     }
 
-    /// Fold one finished turn into the session: assistant message, token
-    /// totals, cost, calibration anchor, auto-compaction. Mirrors the
-    /// non-rendering half of `handle_agent_done`.
-    async fn finish_turn(&mut self, response: &str, usage: TurnUsage) {
+    /// Fold one finished turn into the session: assistant message,
+    /// calibration anchor, auto-compaction. Mirrors the non-rendering half of
+    /// `handle_agent_done`. Token totals and cost are NOT touched here: each
+    /// provider call was already counted once by `apply_completion_usage`.
+    /// `last_call` is the usage of the turn's final provider call; its prompt
+    /// size is the real context size, so calibration uses it rather than the
+    /// run-wide aggregate (which sums every call's prompt).
+    async fn finish_turn(&mut self, response: &str, last_call: TurnUsage) {
         self.session.add_message(MessageRole::Assistant, response);
-        self.session.total_input_tokens = self
-            .session
-            .total_input_tokens
-            .saturating_add(usage.input_tokens);
-        self.session.total_output_tokens = self
-            .session
-            .total_output_tokens
-            .saturating_add(usage.output_tokens);
-        self.session.total_cached_input_tokens = self
-            .session
-            .total_cached_input_tokens
-            .saturating_add(usage.cached_input_tokens);
-        self.session.total_cache_creation_input_tokens = self
-            .session
-            .total_cache_creation_input_tokens
-            .saturating_add(usage.cache_creation_input_tokens);
-        self.session.total_cost += crate::pricing::estimate_cost(
-            crate::pricing::billable_input_tokens(
-                self.cfg
-                    .is_anthropic_native(&self.session.provider, &self.session.model),
-                usage.input_tokens,
-                usage.cached_input_tokens,
-                usage.cache_creation_input_tokens,
-            ),
-            usage.output_tokens,
-            self.session.input_token_cost,
-            self.session.output_token_cost,
-        );
         let context_input_tokens = Session::real_input_tokens(
             self.cfg
                 .is_anthropic_native(&self.session.provider, &self.session.model),
-            usage.input_tokens,
-            usage.cached_input_tokens,
-            usage.cache_creation_input_tokens,
+            last_call.input_tokens,
+            last_call.cached_input_tokens,
+            last_call.cache_creation_input_tokens,
         );
         self.session
-            .set_calibration(context_input_tokens, usage.output_tokens);
+            .set_calibration(context_input_tokens, last_call.output_tokens);
         self.response_buf.clear();
 
         if self.cfg.resolve_compact_enabled() && self.session.needs_compaction(self.reserve()) {
@@ -435,8 +404,9 @@ impl Engine {
         }
     }
 
-    /// Intermediate-call accounting: cost for every tool round trip (the
-    /// `Done` event only carries the final call's usage). Mirrors the
+    /// Per-call accounting: token totals (including cache reads/writes) and
+    /// cost for every provider call of the turn, the last one included. This
+    /// is the ONLY place a turn's usage is added to the session. Mirrors the
     /// `CompletionCall` arm of `handle_agent_event`.
     fn apply_completion_usage(
         &mut self,
@@ -463,6 +433,14 @@ impl Engine {
             .session
             .total_output_tokens
             .saturating_add(output_tokens);
+        self.session.total_cached_input_tokens = self
+            .session
+            .total_cached_input_tokens
+            .saturating_add(cached_input_tokens);
+        self.session.total_cache_creation_input_tokens = self
+            .session
+            .total_cache_creation_input_tokens
+            .saturating_add(cache_creation_input_tokens);
         self.session.total_cost += crate::pricing::estimate_cost(
             crate::pricing::billable_input_tokens(
                 self.cfg
@@ -1614,7 +1592,7 @@ impl Engine {
             "/share" => {
                 let filename = format!(
                     "zerostack-session-{}.html",
-                    &self.session.id[..8.min(self.session.id.len())]
+                    crate::session::short_id(&self.session.id)
                 );
                 let html = crate::extras::export::session_to_html(&self.session);
                 let description = if self.session.name.is_empty() {
@@ -1670,7 +1648,8 @@ impl Engine {
                 Ok(sessions) if sessions.len() == 1 => {
                     let id = sessions.into_iter().next().unwrap().id.to_string();
                     match crate::session::storage::delete_session(&id) {
-                        Ok(()) => sink.write_ok(format!("deleted session {}", &id[..8])),
+                        Ok(()) => sink
+                            .write_ok(format!("deleted session {}", crate::session::short_id(&id))),
                         Err(e) => sink.write_error(format!("failed to delete: {e}")),
                     }
                 }
@@ -1716,7 +1695,7 @@ impl Engine {
             .unwrap_or_default();
         format!(
             "  {}  {}msgs  {}  {}{}",
-            &s.id[..8.min(s.id.len())],
+            crate::session::short_id(&s.id),
             s.messages.len(),
             s.model,
             last,
@@ -1732,7 +1711,7 @@ impl Engine {
     fn cmd_export(&mut self, parts: &[&str], sink: &mut StringSink) -> anyhow::Result<SlashFlow> {
         let default_name = format!(
             "zerostack-session-{}.html",
-            &self.session.id[..8.min(self.session.id.len())]
+            crate::session::short_id(&self.session.id)
         );
         let path = parts
             .get(1)
@@ -1801,9 +1780,9 @@ impl Engine {
             }
             session
         };
-        if session.name.is_empty() {
-            session.name = CompactString::new("imported");
-        }
+        // Never trust identity or approvals from an imported file: fresh id
+        // (no overwrite of an existing session), empty permission allowlist.
+        session.prepare_import();
         let msg_count = session.messages.len();
         if let Err(e) = crate::session::storage::save_session(&session) {
             sink.write_error(format!("failed to save session: {e}"));
@@ -2169,7 +2148,11 @@ impl Engine {
         }
         #[cfg(feature = "memory")]
         {
-            use crate::extras::memory::{Mem, WriteMode, WriteTarget};
+            use crate::extras::memory::{Mem, WriteMode};
+            use crate::ui::slash::memory::{
+                READ_SOURCES_HINT, WRITE_TARGETS_HINT, memory_args, parse_clear, parse_write,
+                resolve_read,
+            };
             match parts.get(1).copied() {
                 None | Some("status") => {
                     let mem = Mem::open();
@@ -2185,97 +2168,54 @@ impl Engine {
                     ));
                 }
                 Some("search") => {
-                    if parts.len() < 3 {
+                    let query = memory_args(parts);
+                    if query.is_empty() {
                         sink.write_error("usage: /memory search <query>");
                         return Ok(SlashFlow::Done);
                     }
-                    let query = parts[2..].join(" ");
-                    let rendered = Mem::open().search(&query).render(4000);
+                    let rendered = Mem::open().search(query).render(4000);
                     sink.write_ok("search results:");
                     for line in rendered.lines() {
                         sink.write_result(line);
                     }
                 }
-                Some("read") => {
-                    if parts.len() < 3 {
-                        sink.write_error("usage: /memory read <source> [name]");
-                        return Ok(SlashFlow::Done);
-                    }
-                    let mem = Mem::open();
-                    let source = parts[2].to_lowercase();
-                    let path = match source.as_str() {
-                        "long_term" | "long" => Some(mem.memory_md()),
-                        "scratchpad" => Some(mem.scratchpad()),
-                        "daily" => Some(mem.daily_file(&mem.today)),
-                        "note" => parts.get(3).and_then(|n| mem.note_path(n)),
-                        _ => {
-                            sink.write_error(format!("unknown source: {source}"));
-                            None
-                        }
-                    };
-                    if let Some(p) = path {
-                        match std::fs::read_to_string(&p) {
-                            Ok(s) => {
-                                sink.write_ok(format!("{} ({source}):", p.display()));
-                                for line in s.lines().take(200) {
-                                    sink.write_result(line);
-                                }
-                            }
-                            Err(e) => sink.write_error(format!("read error: {e}")),
-                        }
-                    }
-                }
-                Some("write") => {
-                    if parts.len() < 4 {
-                        sink.write_error("usage: /memory write <target> <content>");
-                        return Ok(SlashFlow::Done);
-                    }
-                    let mem = Mem::open();
-                    let target_str = parts[2].to_lowercase();
-                    let content = parts[3..].join(" ");
-                    let (target, name) = if let Some(note_name) = target_str.strip_prefix("note:") {
-                        (WriteTarget::Note, Some(note_name))
-                    } else {
-                        match target_str.as_str() {
-                            "long_term" | "long" => (WriteTarget::LongTerm, None),
-                            "scratchpad" => (WriteTarget::Scratchpad, None),
-                            "daily" => (WriteTarget::Daily, None),
-                            _ => {
-                                sink.write_error(format!("unknown target: {target_str}"));
-                                return Ok(SlashFlow::Done);
+                Some("read") => match resolve_read(&Mem::open(), memory_args(parts)) {
+                    Ok((p, source)) => match std::fs::read_to_string(&p) {
+                        Ok(s) => {
+                            sink.write_ok(format!("{} ({source}):", p.display()));
+                            for line in s.lines().take(200) {
+                                sink.write_result(line);
                             }
                         }
-                    };
-                    match mem.write(target, &content, WriteMode::Append, name) {
-                        Ok(msg) => sink.write_ok(msg),
-                        Err(e) => sink.write_error(format!("write error: {e}")),
+                        Err(e) => sink.write_error(format!("read error: {e}")),
+                    },
+                    Err(msg) => {
+                        sink.write_error(msg);
+                        sink.write_result(READ_SOURCES_HINT);
                     }
-                }
+                },
+                Some("write") => match parse_write(memory_args(parts)) {
+                    Ok((target, name, content)) => {
+                        match Mem::open().write(target, content, WriteMode::Append, name) {
+                            Ok(msg) => sink.write_ok(msg),
+                            Err(e) => sink.write_error(format!("write error: {e}")),
+                        }
+                    }
+                    Err(msg) => {
+                        sink.write_error(msg);
+                        sink.write_result(WRITE_TARGETS_HINT);
+                    }
+                },
                 Some("editor") => {
                     sink.write_error("/memory editor needs an interactive terminal");
                 }
-                Some("clear") => {
-                    if parts.len() < 3 {
-                        sink.write_error("usage: /memory clear scratchpad|daily");
-                        return Ok(SlashFlow::Done);
-                    }
-                    let mem = Mem::open();
-                    let target = parts[2].to_lowercase();
-                    let wt = match target.as_str() {
-                        "scratchpad" => Some(WriteTarget::Scratchpad),
-                        "daily" => Some(WriteTarget::Daily),
-                        _ => {
-                            sink.write_error("clear only supports: scratchpad, daily");
-                            None
-                        }
-                    };
-                    if let Some(wt) = wt {
-                        match mem.write(wt, "", WriteMode::Overwrite, None) {
-                            Ok(msg) => sink.write_ok(msg),
-                            Err(e) => sink.write_error(format!("clear error: {e}")),
-                        }
-                    }
-                }
+                Some("clear") => match parse_clear(memory_args(parts)) {
+                    Ok(wt) => match Mem::open().write(wt, "", WriteMode::Overwrite, None) {
+                        Ok(msg) => sink.write_ok(msg),
+                        Err(e) => sink.write_error(format!("clear error: {e}")),
+                    },
+                    Err(msg) => sink.write_error(msg),
+                },
                 _ => sink.write_error("usage: /memory [status|search|read|write|editor|clear]"),
             }
             Ok(SlashFlow::Done)

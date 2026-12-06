@@ -11,6 +11,19 @@ pub const TOOL_RESULT_HEAD_CHARS: usize = 4_000;
 pub const TOOL_RESULT_TAIL_CHARS: usize = 8_000;
 pub const TOOL_RESULT_SAVE_THRESHOLD: usize = TOOL_RESULT_HEAD_CHARS + TOOL_RESULT_TAIL_CHARS;
 
+/// Number of characters shown for a session id in listings and messages.
+pub const SHORT_ID_CHARS: usize = 8;
+
+/// The first [`SHORT_ID_CHARS`] characters of a session id, for display.
+/// Never panics: shorter ids are returned whole, and the cut always falls on a
+/// character boundary (a session file from elsewhere may carry any string).
+pub fn short_id(id: &str) -> &str {
+    match id.char_indices().nth(SHORT_ID_CHARS) {
+        Some((end, _)) => &id[..end],
+        None => id,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageRole {
@@ -561,6 +574,10 @@ impl Session {
             count += msg.media.len();
             msg.media.clear();
         }
+        if count > 0 {
+            // A rewind restore point still carries the dropped attachments.
+            self.rewind_undo = None;
+        }
         count
     }
 
@@ -574,6 +591,10 @@ impl Session {
             let before = msg.media.len();
             msg.media.retain(|m| m.path != target);
             count += before - msg.media.len();
+        }
+        if count > 0 {
+            // A rewind restore point still carries the dropped attachments.
+            self.rewind_undo = None;
         }
         count
     }
@@ -804,7 +825,55 @@ impl Session {
         // Compaction reindexes messages, so the calibration anchor no longer
         // lines up. Drop it; the next completed turn re-anchors.
         self.reset_calibration();
+        // A pending rewind restore point holds the pre-compaction history:
+        // `/redo` would splice the uncompacted messages back in. Drop it.
+        self.rewind_undo = None;
         self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
+    }
+
+    /// Make a session parsed from an imported file safe to adopt: give it a
+    /// fresh id that no stored session uses (so importing can never overwrite
+    /// an existing session, and the file's id is never used as a path), and
+    /// clear its permission allowlist (an imported file must not pre-approve
+    /// tools). Runtime-only state is reset as well.
+    pub fn prepare_import(&mut self) {
+        loop {
+            let id = Uuid::new_v4().to_string();
+            if !storage::session_exists(&id) {
+                self.id = CompactString::new(id);
+                break;
+            }
+        }
+        self.permission_allowlist.clear();
+        self.rewind_undo = None;
+        if self.name.is_empty() {
+            self.name = CompactString::new("imported");
+        }
+    }
+
+    /// Reconcile a resumed session with the provider/model chosen at startup.
+    ///
+    /// `fresh` is the session startup would have created (its provider, model,
+    /// costs and context window come from the CLI flags and config). When
+    /// `cli_explicit` is set (`--provider`, `--model` or `--quick-model` was
+    /// passed), those win and are written into the resumed session. Otherwise
+    /// the resumed session keeps its own provider and model; an empty value
+    /// (very old session files) falls back to `fresh`'s.
+    ///
+    /// Returns the `(provider, model)` the client must be built for.
+    pub fn reconcile_resume(
+        &mut self,
+        fresh: &Session,
+        cli_explicit: bool,
+    ) -> (CompactString, CompactString) {
+        if cli_explicit || self.provider.is_empty() || self.model.is_empty() {
+            self.provider = fresh.provider.clone();
+            self.model = fresh.model.clone();
+            self.input_token_cost = fresh.input_token_cost;
+            self.output_token_cost = fresh.output_token_cost;
+            self.update_context_window(fresh.context_window);
+        }
+        (self.provider.clone(), self.model.clone())
     }
 }
 

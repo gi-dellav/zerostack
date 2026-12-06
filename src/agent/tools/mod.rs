@@ -196,6 +196,13 @@ pub struct ListDirArgs {
     pub path: Option<String>,
 }
 
+/// Returned when a permission check yields `Ask` but no one can be asked:
+/// headless runs without an ask channel, and explore subagents (which share
+/// the parent's rules but never prompt).
+pub(crate) const NO_ASK_CHANNEL_DENIAL: &str = "Permission denied (non-interactive mode): \
+this action needs user approval, which is unavailable here (headless run or subagent). \
+Ask the user, or let the main agent perform it.";
+
 async fn handle_ask_inner(
     ask_tx: &AskSender,
     permission: &PermCheck,
@@ -245,9 +252,7 @@ pub async fn check_perm(
         }
         CheckResult::Ask => {
             let Some(tx) = ask_tx else {
-                return Err(ToolError::Msg(
-                    "Permission denied (non-interactive mode)".to_string(),
-                ));
+                return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
             };
             handle_ask_inner(tx, perm, tool, input_key).await?;
             Ok(None)
@@ -255,18 +260,23 @@ pub async fn check_perm(
     }
 }
 
-pub async fn check_perm_path(
+/// `check_perm` for one bash segment. When `force` is set (the segment
+/// substitutes a command, redirects output to a file, or runs through a
+/// wrapper), an allow verdict is escalated by [`bash::apply_forced_ask`]:
+/// deny still wins.
+pub async fn check_perm_bash(
     permission: &Option<PermCheck>,
     ask_tx: &Option<AskSender>,
-    tool: &str,
-    path: &str,
+    input_key: &str,
+    force: bash::Force,
+    write_targets: &[Option<String>],
 ) -> Result<Option<String>, ToolError> {
     let Some(perm) = permission else {
         return Ok(None);
     };
     let result = {
         let mut guard = perm.lock().unwrap_or_else(|e| e.into_inner());
-        guard.check_path(tool, path)
+        bash::decide_bash_check(&mut guard, input_key, force, write_targets)
     };
     match result {
         CheckResult::Allowed => Ok(None),
@@ -279,6 +289,73 @@ pub async fn check_perm_path(
                 return Err(ToolError::Msg(
                     "Permission denied (non-interactive mode)".to_string(),
                 ));
+            };
+            handle_ask_inner(tx, perm, "bash", input_key).await?;
+            Ok(None)
+        }
+    }
+}
+
+pub async fn check_perm_path(
+    permission: &Option<PermCheck>,
+    ask_tx: &Option<AskSender>,
+    tool: &str,
+    path: &str,
+) -> Result<Option<String>, ToolError> {
+    resolve_path_check(permission, ask_tx, tool, path, |c| c.check_path(tool, path)).await
+}
+
+/// Permission check for the root directory of a search tool (`grep`,
+/// `find_files`). Searching a tree reads it, so the root is checked as a
+/// `read` of that path: `read` deny rules, session allowlist entries and the
+/// outside-the-project Ask all apply, exactly as for the read tool.
+pub async fn check_search_root(
+    permission: &Option<PermCheck>,
+    ask_tx: &Option<AskSender>,
+    path: &str,
+) -> Result<Option<String>, ToolError> {
+    resolve_path_check(permission, ask_tx, "read", path, |c| {
+        c.check_search_root(path)
+    })
+    .await
+}
+
+/// Snapshot of the `read` deny rules, used by `grep`/`find_files` to skip
+/// individual files a deny rule covers (e.g. `**/*.key`) while walking an
+/// otherwise permitted search root. `None` when there is nothing to filter.
+pub fn read_deny_filter(
+    permission: &Option<PermCheck>,
+) -> Option<crate::permission::checker::PathDenyFilter> {
+    permission
+        .as_ref()?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path_deny_filter("read")
+}
+
+async fn resolve_path_check(
+    permission: &Option<PermCheck>,
+    ask_tx: &Option<AskSender>,
+    tool: &str,
+    path: &str,
+    check: impl FnOnce(&mut crate::permission::checker::PermissionChecker) -> CheckResult,
+) -> Result<Option<String>, ToolError> {
+    let Some(perm) = permission else {
+        return Ok(None);
+    };
+    let result = {
+        let mut guard = perm.lock().unwrap_or_else(|e| e.into_inner());
+        check(&mut guard)
+    };
+    match result {
+        CheckResult::Allowed => Ok(None),
+        CheckResult::AllowedWithCoaching(msg) => Ok(Some(msg)),
+        CheckResult::Denied(reason) => {
+            Err(ToolError::Msg(format!("Permission denied: {}", reason)))
+        }
+        CheckResult::Ask => {
+            let Some(tx) = ask_tx else {
+                return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
             };
             handle_ask_inner(tx, perm, tool, path).await?;
             Ok(None)

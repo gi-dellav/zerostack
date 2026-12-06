@@ -837,14 +837,17 @@ fn run_inner(cfg: &mut Config) -> anyhow::Result<SetupOutcome> {
                         // Persist immediately: previously this only updated
                         // in-memory state, so edits were lost on crash,
                         // kill, or terminal close before Quit/Launch.
-                        crate::config::save_config(&new_cfg)?;
+                        // Only this edit is written: `ctx.cfg` also carries
+                        // project-local and CLI values that must stay out
+                        // of the global config file.
+                        crate::config::save_config_changes(&ctx.cfg, &new_cfg)?;
                         ctx.screen = new_screen;
                         ctx.cfg = new_cfg;
                         ctx.message = Some("Saved".to_string());
                     }
                     KeyResult::Outcome(outcome, new_cfg) => {
+                        crate::config::save_config_changes(&ctx.cfg, &new_cfg)?;
                         *cfg = new_cfg;
-                        crate::config::save_config(cfg)?;
                         return Ok(outcome);
                     }
                 }

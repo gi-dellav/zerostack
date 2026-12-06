@@ -40,7 +40,17 @@ With the default `bwrap` backend, a sandboxed command sees:
   `sandbox-network = false` (see below; the default keeps the host network)
 - a cleared environment, repopulated with an allowlist of common variables
   (`PATH`, `HOME`, toolchain and locale variables, and so on)
-- `--die-with-parent`, so the sandboxed process tree does not outlive zerostack
+- `--die-with-parent`, so the sandboxed process tree does not outlive zerostack,
+  and `--new-session`, so it is detached from the controlling terminal
+- a tmpfs over the per-user runtime directory (`$XDG_RUNTIME_DIR`, else
+  `/run/user/$UID`), hiding the session bus, secret service, gpg-agent,
+  pulseaudio and podman sockets that live there; `DBUS_SESSION_BUS_ADDRESS` is
+  not forwarded
+- `/dev/null` bound over `/var/run/docker.sock` and `/run/docker.sock` when they
+  exist, since access to the Docker daemon is root on the host
+- stdin connected to `/dev/null`, a default timeout (`bash_timeout_secs`,
+  600 s) and a 10 MB cap per output stream (these three apply with any backend
+  and with the sandbox off)
 
 In practice this stops the common accidents: a stray `rm -rf` outside the
 project, an installer writing into system directories, a build script editing
@@ -143,14 +153,14 @@ With the `bwrap` backend:
   file-hiding primitive and are not masked; everything else under `$HOME`
   outside the nine directories above (`.env` files, browser profiles, shell
   history) stays fully readable; and live IPC credential endpoints are not
-  touched by directory masking at all. The sandbox environment allowlist
-  still forwards `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, and `/run`
-  stays readable through the read-only root bind, so the freedesktop secret
-  service (gnome-keyring, KWallet) remains reachable from inside the sandbox,
-  and tools built on it, such as `secret-tool`, `git-credential-libsecret`,
-  `docker-credential-secretservice`, and the Python `keyring` package, can
-  still read stored tokens. Masking directories does not address this, and it
-  is not addressed by this change.
+  touched by directory masking at all. The per-user runtime directory is
+  hidden behind a tmpfs and `DBUS_SESSION_BUS_ADDRESS` is no longer forwarded,
+  which cuts off the session bus and the freedesktop secret service
+  (gnome-keyring, KWallet) at their usual paths; the system bus under
+  `/run/dbus` and any socket outside the runtime directory (other than the
+  Docker sockets, which are masked) stay reachable through the read-only root
+  bind, and with the default open network the abstract-namespace sockets do
+  too.
 - **The whole user cache directory is writable.** `~/.cache` (or
   `$XDG_CACHE_HOME`) is bind mounted read write so that build tooling works.
   Anything cached there, including tool caches other programs trust, can be

@@ -41,12 +41,15 @@ pub enum AgentEvent {
         cached_input_tokens: u64,
         cache_creation_input_tokens: u64,
     },
+    /// The run finished. Usage is NOT repeated here: every provider call was
+    /// already reported (and must be counted exactly once) by its own
+    /// [`AgentEvent::CompletionCall`].
     Done {
         response: CompactString,
-        input_tokens: u64,
-        output_tokens: u64,
-        cached_input_tokens: u64,
-        cache_creation_input_tokens: u64,
+        /// Usage of the run's LAST provider call. Its prompt size is the real
+        /// size of the context, which is what the context meter calibrates
+        /// on; the run-wide aggregate would sum every call's prompt.
+        last_call: crate::ui::state::TurnUsage,
     },
 }
 

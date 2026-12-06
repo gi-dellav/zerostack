@@ -79,14 +79,26 @@ pub async fn handle_agent_event(
                 return Ok(());
             }
 
-            if run.response_start_block.is_none() {
+            // Append the token to the response's own running block, by index:
+            // other blocks may have been pushed after it mid-stream (a
+            // `queued:` notice, a /btw answer, /queue output), and appending
+            // to the *last* block would put the reply text into those. Layout
+            // renders the unfinished tail line as plain text and parses
+            // markdown only for completed lines, instead of re-parsing the
+            // whole response.
+            let appended = run
+                .response_start_block
+                .is_some_and(|idx| renderer.feed_mut().append_to(idx, &safe));
+            if !appended {
+                // No streaming block yet (or it was dropped): start one with
+                // the whole response so far.
                 renderer.feed_mut().push_streaming_block(BlockStyle::Agent);
-                run.response_start_block = Some(renderer.feed().block_count() - 1);
+                let idx = renderer.feed().block_count() - 1;
+                run.response_start_block = Some(idx);
+                renderer
+                    .feed_mut()
+                    .append_to(idx, run.response_buf.as_str());
             }
-            // Append the token to the running block: layout renders the
-            // unfinished tail line as plain text and parses markdown only for
-            // completed lines, instead of re-parsing the whole response.
-            renderer.feed_mut().append_to_last(&safe);
 
             // Throttle repaints: redraw when a line completed (markdown
             // structure changes at line boundaries) or while the buffer is
@@ -220,25 +232,9 @@ pub async fn handle_agent_event(
         }
         AgentEvent::Done {
             response,
-            input_tokens,
-            output_tokens,
-            cached_input_tokens,
-            cache_creation_input_tokens,
+            last_call,
         } => {
-            handle_agent_done(
-                response,
-                TurnUsage {
-                    input_tokens,
-                    output_tokens,
-                    cached_input_tokens,
-                    cache_creation_input_tokens,
-                },
-                renderer,
-                run,
-                ui,
-                chain,
-            )
-            .await?;
+            handle_agent_done(response, last_call, renderer, run, ui, chain).await?;
         }
         AgentEvent::CompletionCall {
             input_tokens,
@@ -246,41 +242,15 @@ pub async fn handle_agent_event(
             cached_input_tokens,
             cache_creation_input_tokens,
         } => {
-            // Real provider-reported usage for the call that just finished.
-            // The local len()/4 heuristic in session.total_estimated_tokens
-            // undercounts code-heavy turns; trust the real number as a floor
-            // so the status bar's x/y/% reflects what the provider actually saw.
-            // Use the cache-inclusive prompt size so Anthropic cache hits (which
-            // report input_tokens excluding cached tokens) don't deflate it.
-            let real = Session::real_input_tokens(
-                ui.cfg
-                    .is_anthropic_native(&ui.session.provider, &ui.session.model),
-                input_tokens,
-                cached_input_tokens,
-                cache_creation_input_tokens,
-            )
-            .saturating_add(output_tokens);
-            if real > ui.session.total_estimated_tokens {
-                ui.session.total_estimated_tokens = real;
-            }
-            // Accumulate cost for intermediate calls (tool-use turns). The Done
-            // event only carries the final call's usage, so without this every
-            // tool-call round-trip would go uncosted.
-            ui.session.total_input_tokens =
-                ui.session.total_input_tokens.saturating_add(input_tokens);
-            ui.session.total_output_tokens =
-                ui.session.total_output_tokens.saturating_add(output_tokens);
-            ui.session.total_cost += crate::pricing::estimate_cost(
-                crate::pricing::billable_input_tokens(
-                    ui.cfg
-                        .is_anthropic_native(&ui.session.provider, &ui.session.model),
+            apply_completion_usage(
+                ui.session,
+                ui.cfg,
+                TurnUsage {
                     input_tokens,
+                    output_tokens,
                     cached_input_tokens,
                     cache_creation_input_tokens,
-                ),
-                output_tokens,
-                ui.session.input_token_cost,
-                ui.session.output_token_cost,
+                },
             );
         }
         AgentEvent::Retrying { attempt, max } => {
@@ -311,6 +281,58 @@ pub async fn handle_agent_event(
         }
     }
     Ok(())
+}
+
+/// Fold one provider call's real usage into the session. This is the only
+/// place the TUI adds a turn's usage to the totals: rig reports every call
+/// (the last one included) as a `CompletionCall`, while `Done` carries no
+/// usage to add, so each call is counted exactly once.
+pub(crate) fn apply_completion_usage(
+    session: &mut Session,
+    cfg: &crate::config::Config,
+    call: TurnUsage,
+) {
+    let anthropic_native = cfg.is_anthropic_native(&session.provider, &session.model);
+    // The local len()/4 heuristic in session.total_estimated_tokens
+    // undercounts code-heavy turns; trust the real number as a floor so the
+    // status bar's x/y/% reflects what the provider actually saw. Use the
+    // cache-inclusive prompt size so Anthropic cache hits (which report
+    // input_tokens excluding cached tokens) don't deflate it.
+    let real = Session::real_input_tokens(
+        anthropic_native,
+        call.input_tokens,
+        call.cached_input_tokens,
+        call.cache_creation_input_tokens,
+    )
+    .saturating_add(call.output_tokens);
+    if real > session.total_estimated_tokens {
+        session.total_estimated_tokens = real;
+    }
+    // `total_input_tokens`/`total_output_tokens` keep the raw provider-reported
+    // counts (that's what those fields mean), but cost prices the *billable*
+    // input — for Anthropic that folds in cache reads/writes, which the raw
+    // `input_tokens` excludes yet are still billed (see `billable_input_tokens`).
+    session.total_input_tokens = session.total_input_tokens.saturating_add(call.input_tokens);
+    session.total_output_tokens = session
+        .total_output_tokens
+        .saturating_add(call.output_tokens);
+    session.total_cached_input_tokens = session
+        .total_cached_input_tokens
+        .saturating_add(call.cached_input_tokens);
+    session.total_cache_creation_input_tokens = session
+        .total_cache_creation_input_tokens
+        .saturating_add(call.cache_creation_input_tokens);
+    session.total_cost += crate::pricing::estimate_cost(
+        crate::pricing::billable_input_tokens(
+            anthropic_native,
+            call.input_tokens,
+            call.cached_input_tokens,
+            call.cache_creation_input_tokens,
+        ),
+        call.output_tokens,
+        session.input_token_cost,
+        session.output_token_cost,
+    );
 }
 
 /// Session call id a `ToolResult` event's output belongs to.
@@ -355,7 +377,7 @@ fn save_session_if_enabled(
 
 async fn handle_agent_done(
     response: CompactString,
-    usage: TurnUsage,
+    last_call: TurnUsage,
     renderer: &mut Renderer,
     run: &mut AgentRunState,
     ui: &mut UiContext<'_>,
@@ -367,12 +389,13 @@ async fn handle_agent_done(
     run.was_reasoning = false;
 
     if !run.response_buf.is_empty() {
-        if let Some(start) = run.response_start_block {
-            // Drop anything interleaved after the streaming block, then
-            // finalize it: the full response (including the last line) is
-            // parsed as markdown once, here.
-            renderer.feed_mut().truncate_blocks(start + 1);
-            renderer.feed_mut().finalize_last();
+        if let Some(start) = run.response_start_block
+            && renderer.feed_mut().finalize_block(start)
+        {
+            // Finalize the streaming block in place: the full response
+            // (including the last line) is parsed as markdown once, here.
+            // Blocks interleaved after it (queued notices, /btw answers) are
+            // kept — they hold their own content, not reply text.
         } else {
             renderer
                 .feed_mut()
@@ -386,31 +409,11 @@ async fn handle_agent_done(
     renderer.write_line("", Color::White)?;
     renderer.write_line("", Color::White)?;
     ui.session.add_message(MessageRole::Assistant, &response);
-    // `total_input_tokens`/`total_output_tokens` keep the raw provider-reported
-    // counts (that's what those fields mean), but cost prices the *billable*
-    // input — for Anthropic that folds in cache reads/writes, which the raw
-    // `input_tokens` excludes yet are still billed (see `billable_input_tokens`).
-    ui.session.total_input_tokens = ui
-        .session
-        .total_input_tokens
-        .saturating_add(usage.input_tokens);
-    ui.session.total_output_tokens = ui
-        .session
-        .total_output_tokens
-        .saturating_add(usage.output_tokens);
-    ui.session.total_cost += crate::pricing::estimate_cost(
-        crate::pricing::billable_input_tokens(
-            ui.cfg
-                .is_anthropic_native(&ui.session.provider, &ui.session.model),
-            usage.input_tokens,
-            usage.cached_input_tokens,
-            usage.cache_creation_input_tokens,
-        ),
-        usage.output_tokens,
-        ui.session.input_token_cost,
-        ui.session.output_token_cost,
-    );
-    // Anchor context-size accounting to the provider's real usage. Context
+    // Totals and cost were already counted per call (`apply_completion_usage`).
+    // Anchor context-size accounting to the provider's real usage of the LAST
+    // call: its prompt is the whole context as the model saw it, whereas the
+    // run-wide aggregate sums every call's prompt and would make the meter
+    // (and auto-compaction) fire far too early on multi-call turns. Context
     // measurement needs the full prompt size, so use the cache-inclusive count
     // (Anthropic reports input_tokens excluding cached/cache-creation tokens,
     // which would otherwise collapse the context meter to ~0 on cache hits).
@@ -418,12 +421,12 @@ async fn handle_agent_done(
     let context_input_tokens = Session::real_input_tokens(
         ui.cfg
             .is_anthropic_native(&ui.session.provider, &ui.session.model),
-        usage.input_tokens,
-        usage.cached_input_tokens,
-        usage.cache_creation_input_tokens,
+        last_call.input_tokens,
+        last_call.cached_input_tokens,
+        last_call.cache_creation_input_tokens,
     );
     ui.session
-        .set_calibration(context_input_tokens, usage.output_tokens);
+        .set_calibration(context_input_tokens, last_call.output_tokens);
     run.agent_line_started = false;
     run.response_buf.clear();
     run.response_start_block = None;

@@ -1205,3 +1205,175 @@ fn effective_reserve_adds_block_estimate() {
     // never drops below base
     assert!(effective_reserve(1000, Some("tiny")) >= 1000);
 }
+
+#[test]
+fn concurrent_appends_lose_no_lines() {
+    // Each writer is its own `Mem` (like separate zerostack processes on one
+    // store); the locked read-modify-write must keep every appended line.
+    let m = fresh("conc");
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let mem = Mem {
+                root: m.root.clone(),
+                project: m.project.clone(),
+                today: m.today.clone(),
+            };
+            std::thread::spawn(move || {
+                for j in 0..10 {
+                    mem.write(
+                        WriteTarget::LongTerm,
+                        &format!("fact {t}-{j}"),
+                        WriteMode::Append,
+                        None,
+                    )
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let content = fs::read_to_string(memory_md(&m)).unwrap();
+    assert_eq!(content.lines().count(), 80, "{content}");
+    let leftovers: Vec<_> = fs::read_dir(memory_md(&m).parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+    cleanup(&m);
+}
+
+// ── `/memory` slash-command argument parsing ──────────────────────────────
+//
+// `handle_slash` splits the input with `splitn(3, ' ')`, so the handlers get
+// `["/memory", "<sub>", "<everything else>"]`. These drive the exact `parts`
+// shape that split produces.
+
+mod slash_args {
+    use super::{cleanup, daily, fresh, pdir};
+    use crate::extras::memory::{WriteMode, WriteTarget};
+    use crate::ui::slash::memory::{memory_args, parse_clear, parse_write, resolve_read};
+    use std::fs;
+
+    fn split(input: &str) -> Vec<&str> {
+        input.trim().splitn(3, ' ').collect()
+    }
+
+    #[test]
+    fn write_parses_target_and_multi_word_content() {
+        let parts = split("/memory write scratchpad - [ ] ship the fix");
+        let (target, name, content) = parse_write(memory_args(&parts)).unwrap();
+        assert!(matches!(target, WriteTarget::Scratchpad));
+        assert_eq!(name, None);
+        assert_eq!(content, "- [ ] ship the fix");
+    }
+
+    #[test]
+    fn write_all_targets_round_trip_to_disk() {
+        let m = fresh("slash-write");
+        for (input, path) in [
+            ("/memory write long_term likes tea", m.memory_md()),
+            ("/memory write LONG remembers this", m.memory_md()),
+            ("/memory write scratchpad - [ ] todo item", m.scratchpad()),
+            ("/memory write daily did a thing", daily(&m, &m.today)),
+            (
+                "/memory write note:Ideas big idea here",
+                pdir(&m).join("notes").join("Ideas.md"),
+            ),
+        ] {
+            let parts = split(input);
+            let (target, name, content) =
+                parse_write(memory_args(&parts)).unwrap_or_else(|e| panic!("{input}: {e}"));
+            m.write(target, content, WriteMode::Append, name)
+                .unwrap_or_else(|e| panic!("{input}: {e}"));
+            let on_disk = fs::read_to_string(&path).unwrap();
+            assert!(
+                on_disk.contains(content),
+                "{input}: {} should contain {content:?}: {on_disk}",
+                path.display()
+            );
+        }
+        cleanup(&m);
+    }
+
+    #[test]
+    fn write_rejects_missing_content_and_unknown_target() {
+        for input in [
+            "/memory write",
+            "/memory write scratchpad",
+            "/memory write scratchpad   ",
+            "/memory write note: text",
+        ] {
+            let parts = split(input);
+            assert!(parse_write(memory_args(&parts)).is_err(), "{input}");
+        }
+        let parts = split("/memory write bogus text");
+        let err = parse_write(memory_args(&parts)).unwrap_err();
+        assert!(err.contains("unknown target"), "{err}");
+    }
+
+    #[test]
+    fn read_resolves_every_documented_form() {
+        let m = fresh("slash-read");
+        let cases = [
+            ("/memory read long_term", m.memory_md()),
+            ("/memory read scratchpad", m.scratchpad()),
+            ("/memory read daily", daily(&m, &m.today)),
+            ("/memory read daily 2026-01-31", daily(&m, "2026-01-31")),
+            (
+                "/memory read note foo",
+                pdir(&m).join("notes").join("foo.md"),
+            ),
+        ];
+        for (input, expected) in cases {
+            let parts = split(input);
+            let (path, _label) =
+                resolve_read(&m, memory_args(&parts)).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(path, expected, "{input}");
+        }
+        cleanup(&m);
+    }
+
+    #[test]
+    fn read_rejects_bad_names_and_dates() {
+        let m = fresh("slash-read-bad");
+        for input in [
+            "/memory read",
+            "/memory read note",
+            "/memory read note ../escape",
+            "/memory read daily ../../etc",
+            "/memory read daily 2026-13-01",
+            "/memory read daily yesterday",
+            "/memory read nonsense",
+            "/memory read note a b",
+        ] {
+            let parts = split(input);
+            assert!(resolve_read(&m, memory_args(&parts)).is_err(), "{input}");
+        }
+        cleanup(&m);
+    }
+
+    #[test]
+    fn clear_parses_target() {
+        let parts = split("/memory clear scratchpad");
+        assert!(matches!(
+            parse_clear(memory_args(&parts)),
+            Ok(WriteTarget::Scratchpad)
+        ));
+        let parts = split("/memory clear DAILY");
+        assert!(matches!(
+            parse_clear(memory_args(&parts)),
+            Ok(WriteTarget::Daily)
+        ));
+        for input in [
+            "/memory clear",
+            "/memory clear long_term",
+            "/memory clear daily x",
+        ] {
+            let parts = split(input);
+            assert!(parse_clear(memory_args(&parts)).is_err(), "{input}");
+        }
+    }
+}

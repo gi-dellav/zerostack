@@ -33,7 +33,7 @@ multithread = ["tokio/rt-multi-thread"]
 multimodal = ["rig/image", "dep:base64"]
 pdf = ["multimodal", "dep:lopdf"]
 advisor = []
-hooks = []
+hooks = ["dep:sha2"]
 lsp = ["dep:lsp-types"]
 rtk = []
 
@@ -72,6 +72,7 @@ dirs = "7"
 compact_str = { version = "0.10", features = ["serde"] }
 smallvec = "1"
 regex = "1"
+sha2 = { version = "0.10", optional = true }
 unicode-width = "0.2"
 ignore = "0.4"
 pulldown-cmark = "0.13"

@@ -2,7 +2,10 @@ use ignore::WalkBuilder;
 use regex::Regex;
 use rig::tool::Tool;
 
-use crate::agent::tools::{AskSender, GrepArgs, PermCheck, ToolError, check_perm, is_skip_dir};
+use crate::agent::tools::{
+    AskSender, GrepArgs, PermCheck, ToolError, check_perm, check_search_root, is_skip_dir,
+    read_deny_filter,
+};
 
 pub struct GrepTool {
     pub permission: Option<PermCheck>,
@@ -89,10 +92,15 @@ impl Tool for GrepTool {
         );
         let coaching = check_perm(&self.permission, &self.ask_tx, "grep", &args.pattern).await?;
 
+        let search_path = crate::fs::expand_tilde(args.path.as_deref().unwrap_or("."));
+        // The search root is a read of that directory tree: apply the read
+        // tool's path rules (deny rules, outside-the-project Ask).
+        let path_coaching = check_search_root(&self.permission, &self.ask_tx, &search_path).await?;
+        let coaching = coaching.or(path_coaching);
+        let deny_filter = read_deny_filter(&self.permission);
+
         let re = Regex::new(&args.pattern)
             .map_err(|e| ToolError::Msg(format!("Invalid regex pattern: {}", e)))?;
-
-        let search_path = crate::fs::expand_tilde(args.path.as_deref().unwrap_or("."));
         let context = args.context_lines.unwrap_or(0);
 
         let include_re = args.include.as_ref().map(|g| {
@@ -123,6 +131,7 @@ impl Tool for GrepTool {
         for entry in walker
             .flatten()
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter(|e| deny_filter.as_ref().is_none_or(|f| !f.is_denied(e.path())))
         {
             if all_results.len() >= max_results {
                 break;

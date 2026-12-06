@@ -301,7 +301,10 @@ pub fn handle(_parts: &[&str], ctx: &mut SlashCtx<'_>) {
         "  Alt+M                  quick-model switcher",
     );
     write_result(ctx.renderer, "  Alt+P                  prompt switcher");
-    write_result(ctx.renderer, "  Ctrl+C / Ctrl+D        interrupt/quit");
+    write_result(
+        ctx.renderer,
+        "  Ctrl+C / Ctrl+D        interrupt/quit (with text: clear input / delete char)",
+    );
     write_result(
         ctx.renderer,
         "  mouse scroll           scroll chat (requires mouse_capture)",

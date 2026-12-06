@@ -518,7 +518,7 @@ async fn handle_model_subagent(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow
 
     if parts.len() < 2 {
         let (provider_name, model_name) =
-            subagents::with_config(|cfg| (cfg.client.provider_name(), cfg.model_name.clone()));
+            subagents::with_config(|cfg| (cfg.client.provider_name(), cfg.model_name.clone()))?;
         write_ok(
             ctx.renderer,
             format!("current subagent model: {} / {}", provider_name, model_name),
@@ -547,7 +547,7 @@ async fn handle_models_subagent(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyho
 
     if parts.len() < 2 {
         let (provider_name, model_name) =
-            subagents::with_config(|cfg| (cfg.client.provider_name(), cfg.model_name.clone()));
+            subagents::with_config(|cfg| (cfg.client.provider_name(), cfg.model_name.clone()))?;
         if sorted.is_empty() {
             write_ok(
                 ctx.renderer,
@@ -624,6 +624,7 @@ async fn model_for_subagent(
     let max_turns = ctx.cfg.task_max_turns.unwrap_or(20);
     let _agent = crate::extras::subagents::builder::build_explore_agent(
         model,
+        None,
         max_turns,
         ctx.cfg,
         #[cfg(feature = "archmd")]

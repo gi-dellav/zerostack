@@ -1,6 +1,8 @@
 #![allow(unsafe_code)]
 
 #[cfg(all(test, feature = "acp"))]
+mod acp_security_tests;
+#[cfg(all(test, feature = "acp"))]
 mod acp_tests;
 #[cfg(all(test, feature = "advisor"))]
 mod advisor_tests;
@@ -97,6 +99,8 @@ mod renderer_tests;
 mod resumed_history_tests;
 #[cfg(all(test, feature = "rtk"))]
 mod rtk_tests;
+#[cfg(test)]
+mod runner_usage_tests;
 #[cfg(test)]
 mod sandbox_agent_cutoff_tests;
 #[cfg(test)]

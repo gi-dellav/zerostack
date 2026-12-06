@@ -106,3 +106,72 @@ async fn zerostack_test_wait_until(mut predicate: impl FnMut() -> bool) {
         sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn test_output_command_gives_child_null_stdin() {
+    let sandbox = Sandbox::new(false, "bwrap");
+    // With an inherited stdin this would block (or stop the job with SIGTTIN
+    // in the TUI); with /dev/null it reads EOF immediately.
+    let output = timeout(
+        Duration::from_secs(5),
+        sandbox.output_command("cat; echo eof"),
+    )
+    .await
+    .expect("reading stdin must not block")
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "eof");
+}
+
+#[tokio::test]
+async fn test_output_command_caps_output_and_keeps_draining() {
+    let sandbox = Sandbox::new(false, "bwrap").with_max_output_bytes(1000);
+    // 1 MB is far past the pipe buffer: if the reader stopped draining at the
+    // cap, the writer would block and the command would never finish.
+    let output = timeout(
+        Duration::from_secs(10),
+        sandbox.output_command("head -c 1000000 /dev/zero | tr '\\0' a; echo done >&2"),
+    )
+    .await
+    .expect("the child must not block on a full pipe")
+    .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with(&"a".repeat(1000)), "{}", &stdout[..50]);
+    assert!(stdout.contains("[output truncated"), "{stdout}");
+    assert!(stdout.contains("discarded 999000 more"), "{stdout}");
+    assert!(stdout.len() < 1300);
+    assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "done");
+}
+
+#[test]
+fn test_capped_output_never_splits_a_utf8_character() {
+    use crate::sandbox::CappedOutput;
+    // "é" is two bytes: a cap of 3 falls in the middle of the second one.
+    let mut out = CappedOutput::new(3);
+    out.push("éé".as_bytes());
+    let bytes = out.finish();
+    let text = String::from_utf8(bytes).expect("output must stay valid UTF-8");
+    assert!(text.starts_with("é\n[output truncated"), "{text}");
+    assert!(text.contains("discarded 2 more"), "{text}");
+
+    // Split across two pushes, with the cut inside a 4-byte character.
+    let mut out = CappedOutput::new(6);
+    out.push(b"ab");
+    out.push("c😀d".as_bytes());
+    let text = String::from_utf8(out.finish()).unwrap();
+    assert!(text.starts_with("abc\n"), "{text}");
+
+    let mut out = CappedOutput::new(10);
+    out.push(b"short");
+    assert_eq!(out.finish(), b"short");
+}
+
+#[test]
+fn test_utf8_boundary() {
+    use crate::sandbox::utf8_boundary;
+    assert_eq!(utf8_boundary(b"abc"), 3);
+    assert_eq!(utf8_boundary(&"é".as_bytes()[..1]), 0);
+    assert_eq!(utf8_boundary("aé".as_bytes()), 3);
+    assert_eq!(utf8_boundary(&"a😀".as_bytes()[..4]), 1);
+    assert_eq!(utf8_boundary(b""), 0);
+}

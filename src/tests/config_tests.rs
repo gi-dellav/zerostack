@@ -660,3 +660,171 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
         Some(McpServerConfig::Command { .. })
     ));
 }
+
+// --- setup / first-startup MCP save: keep local + CLI values out of the
+// global config file ---
+
+#[test]
+fn apply_config_changes_keeps_local_override_out_of_global() {
+    use crate::config::apply_config_changes;
+    let mut global = Config {
+        provider: Some(CompactString::new("openrouter")),
+        ..Config::default()
+    };
+    let mut gkeys = HashMap::new();
+    gkeys.insert("openrouter".to_string(), "or-key".to_string());
+    global.api_keys = Some(gkeys);
+
+    // Effective config = global + `.zerostack/config.toml`.
+    let before = merge_config_override(
+        &global,
+        "yolo = true\nprovider = \"anthropic\"\n[custom_providers.local-gw]\nprovider_type = \"openai\"\nbase_url = \"http://local\"\n",
+    )
+    .unwrap();
+
+    // The user adds one custom provider and its key in setup.
+    let mut after = before.clone();
+    after
+        .custom_providers
+        .get_or_insert_with(HashMap::new)
+        .insert("new-gw".to_string(), custom_provider("openai"));
+    after
+        .api_keys
+        .get_or_insert_with(HashMap::new)
+        .insert("new-gw".to_string(), "gw-key".to_string());
+
+    let saved = apply_config_changes(&global, &before, &after).unwrap();
+    let cps = saved.custom_providers.as_ref().unwrap();
+    assert!(cps.contains_key("new-gw"));
+    assert!(!cps.contains_key("local-gw"), "local provider leaked");
+    assert_eq!(saved.yolo, None, "local yolo leaked");
+    assert_eq!(saved.provider.as_deref(), Some("openrouter"));
+    let keys = saved.api_keys.as_ref().unwrap();
+    assert_eq!(keys.get("openrouter").map(String::as_str), Some("or-key"));
+    assert_eq!(keys.get("new-gw").map(String::as_str), Some("gw-key"));
+}
+
+#[test]
+fn apply_config_changes_applies_edits_and_removals() {
+    use crate::config::apply_config_changes;
+    let mut keys = HashMap::new();
+    keys.insert("openai".to_string(), "old".to_string());
+    keys.insert("anthropic".to_string(), "a".to_string());
+    let global = Config {
+        provider: Some(CompactString::new("openai")),
+        api_keys: Some(keys),
+        ..Config::default()
+    };
+    let before = global.clone();
+    let mut after = before.clone();
+    after.provider = Some(CompactString::new("anthropic"));
+    let k = after.api_keys.as_mut().unwrap();
+    k.insert("openai".to_string(), "new".to_string());
+    k.remove("anthropic");
+
+    let saved = apply_config_changes(&global, &before, &after).unwrap();
+    assert_eq!(saved.provider.as_deref(), Some("anthropic"));
+    let k = saved.api_keys.unwrap();
+    assert_eq!(k.get("openai").map(String::as_str), Some("new"));
+    assert!(!k.contains_key("anthropic"));
+}
+
+#[test]
+fn apply_config_changes_no_change_leaves_global_untouched() {
+    use crate::config::apply_config_changes;
+    let global = Config {
+        model: Some(CompactString::new("m")),
+        ..Config::default()
+    };
+    let before = merge_config_override(&global, "show_reasoning = true\n").unwrap();
+    let saved = apply_config_changes(&global, &before, &before.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        serde_json::to_value(&global).unwrap()
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn apply_config_changes_drops_cli_and_injected_mcp_servers() {
+    use crate::config::apply_config_changes;
+    use crate::extras::mcp::config::McpServerConfig;
+    let global = Config::default();
+    let mut before = global.clone();
+    // `--mcp` CLI server + injected Exa default.
+    let mut servers = HashMap::new();
+    servers.insert(
+        "cli-server".to_string(),
+        McpServerConfig::Command {
+            command: "x".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            connect_timeout_secs: None,
+            tool_timeout_secs: None,
+            connect_retries: None,
+        },
+    );
+    before.mcp_servers = Some(servers);
+    crate::config::inject_mcp_defaults(&mut before);
+
+    // First-startup MCP prompt answers.
+    let mut after = before.clone();
+    after.enable_context7_mcp = Some(true);
+    after.enable_grepapp_mcp = Some(false);
+    crate::config::inject_mcp_defaults(&mut after);
+
+    let saved = apply_config_changes(&global, &before, &after).unwrap();
+    assert_eq!(saved.enable_context7_mcp, Some(true));
+    assert_eq!(saved.enable_grepapp_mcp, Some(false));
+    let servers = saved.mcp_servers.unwrap_or_default();
+    assert!(!servers.contains_key("cli-server"), "CLI MCP server leaked");
+    assert!(!servers.contains_key("Context7"));
+    assert!(!servers.contains_key("Exa Web Search"));
+}
+
+#[cfg(unix)]
+#[test]
+fn save_config_writes_owner_only_and_tightens_existing_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("zs_savecfg_mode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = ZS_CONFIG_DIR_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("ZS_CONFIG_DIR", &dir) };
+
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "model = \"m\"\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut keys = HashMap::new();
+    keys.insert("openai".to_string(), "sk-secret".to_string());
+    let cfg = Config {
+        api_keys: Some(keys),
+        ..Config::default()
+    };
+    crate::config::save_config(&cfg).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // save_config_changes re-reads the file and keeps unrelated keys.
+    let before = Config::default();
+    let after = Config {
+        provider: Some(CompactString::new("openai")),
+        ..Config::default()
+    };
+    crate::config::save_config_changes(&before, &after).unwrap();
+    let back: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(back.provider.as_deref(), Some("openai"));
+    assert_eq!(
+        back.api_keys.unwrap().get("openai").map(String::as_str),
+        Some("sk-secret")
+    );
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    unsafe { std::env::remove_var("ZS_CONFIG_DIR") };
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}

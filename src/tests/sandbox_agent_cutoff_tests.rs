@@ -148,3 +148,99 @@ fn test_no_host_ssh_auth_sock_emits_no_dev_null_bind() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_essential_env_excludes_session_bus_address() {
+    let env: HashMap<&str, &str> = HashMap::from([
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+        ("PATH", "/usr/bin:/bin"),
+    ]);
+    let vars = essential_env_from(|name| env.get(name).map(|value| value.to_string()));
+    assert!(vars.iter().any(|(k, _)| *k == "PATH"));
+    assert!(
+        !vars.iter().any(|(k, _)| k.starts_with("DBUS_")),
+        "no DBUS_* variable may reach the sandbox environment: {vars:?}"
+    );
+}
+
+#[test]
+fn test_runtime_dir_is_covered_by_tmpfs_before_cwd_bind() {
+    let runtime = dir("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let cache_dir = dir("runtime-cache");
+    let sandbox =
+        bwrap_sandbox(Vec::new(), cache_dir.clone()).with_runtime_dir(Some(runtime.clone()));
+
+    let args = args_of(&sandbox.wrap_command("echo hello").unwrap());
+    let cwd = std::env::current_dir().unwrap();
+    let cwd_str = cwd.to_string_lossy();
+    let tmpfs = pair_at(&args, "--tmpfs", &runtime.to_string_lossy())
+        .unwrap_or_else(|| panic!("expected a tmpfs over the runtime dir: {args:?}"));
+    let cwd_bind = triple_at(&args, "--bind", &cwd_str, &cwd_str)
+        .unwrap_or_else(|| panic!("the cwd bind must still be emitted: {args:?}"));
+    assert!(
+        tmpfs < cwd_bind,
+        "the runtime-dir tmpfs must not shadow the cwd bind: {args:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&runtime);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn test_missing_runtime_dir_emits_no_tmpfs() {
+    let runtime = dir("runtime-missing");
+    let _ = std::fs::remove_dir_all(&runtime);
+    let cache_dir = dir("runtime-missing-cache");
+    let sandbox =
+        bwrap_sandbox(Vec::new(), cache_dir.clone()).with_runtime_dir(Some(runtime.clone()));
+    let args = args_of(&sandbox.wrap_command("echo hello").unwrap());
+    assert!(pair_at(&args, "--tmpfs", &runtime.to_string_lossy()).is_none());
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn test_existing_docker_socket_is_masked_and_missing_one_is_not() {
+    let sock_dir = dir("docker");
+    let sock = touch_socket(&sock_dir, "docker.sock");
+    let missing = sock_dir.join("missing.sock");
+    let cache_dir = dir("docker-cache");
+    let sandbox = bwrap_sandbox(Vec::new(), cache_dir.clone())
+        .with_docker_sockets(vec![sock.clone(), missing.clone()]);
+
+    let args = args_of(&sandbox.wrap_command("echo hello").unwrap());
+    let resolved = sock.canonicalize().unwrap();
+    assert!(
+        triple_at(
+            &args,
+            "--ro-bind-try",
+            "/dev/null",
+            &resolved.to_string_lossy()
+        )
+        .is_some(),
+        "expected /dev/null bound over the docker socket: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|a| a == &missing.to_string_lossy()),
+        "a socket missing on the host must not be bound over: {args:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&sock_dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn test_bwrap_runs_command_in_new_session_and_dies_with_parent() {
+    let cache_dir = dir("session-cache");
+    let sandbox = bwrap_sandbox(Vec::new(), cache_dir.clone());
+    let args = args_of(&sandbox.wrap_command("echo hello").unwrap());
+    let shell = args.iter().position(|a| a == "bash").unwrap();
+    for flag in ["--new-session", "--die-with-parent"] {
+        let idx = args
+            .iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("{flag} missing: {args:?}"));
+        assert!(idx < shell, "{flag} must precede the command: {args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

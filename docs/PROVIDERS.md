@@ -73,7 +73,7 @@ the `custom_providers` key in the config file:
 | ----------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `provider_type`               | string  | Must be one of the built-in provider types (`openrouter`, `openai`, `anthropic`, `gemini`, `ollama`, `opencode-zen`, `opencode-go`). |
 | `base_url`                    | string  | The API base URL.                                                                                                                                                             |
-| `api_key_env`                 | string  | Optional. Name of an environment variable holding the API key. Falls back to the provider-kind default if not set.                                                            |
+| `api_key_env`                 | string  | Optional. Name of an environment variable holding the API key. If not set, the key comes only from `api_keys["<provider name>"]` (or `--api-key`), and is empty when that entry is missing too; the provider-kind default (e.g. `OPENAI_API_KEY`) is never used, so a gateway is never sent your built-in provider key. |
 | `api_style`                   | string  | Optional. For OpenAI-based providers: `"responses"` (Responses API, default when no `base_url` is set) or `"completions"` (Chat Completions, default when `base_url` is set). |
 | `headers`                     | object  | Optional. HTTP headers to include in every request. Values support `${ENV_VAR}` expansion.                                                                                    |
 | `danger_accept_invalid_certs` | boolean | Optional. Disables TLS certificate verification (MITM risk — use with care).                                                                                                  |
@@ -114,10 +114,23 @@ Header values can reference environment variables with `${VAR}` syntax:
 The API key is resolved in this priority order:
 
 1. **CLI flag** `--api-key` (visible in process listings — use with care)
-2. **Environment variable** — either the custom one from `api_key_env`, or the
-   default env var for the provider kind
-3. **Config file** `api_keys` map — keyed by provider slug or custom provider name
+2. **Environment variable** — for a built-in provider, its default env var
+   (table above); for a custom provider, only the one named by its
+   `api_key_env` (if set)
+3. **Config file** `api_keys` map — keyed by the provider slug for a built-in
+   provider, by the custom provider name for a custom provider
 4. **Ollama** — returns an empty string (no key required)
+5. **Custom provider without `api_key_env`** — if neither of the above found
+   a key, the provider is treated as keyless and gets an empty key (handy for
+   local servers such as vLLM or llama.cpp). A custom provider that sets
+   `api_key_env` but whose variable is unset still fails with an error.
+
+A custom provider never falls back to the key of its `provider_type`: a
+`company-gateway` with `provider_type: openai` and no `api_key_env` does not
+receive `OPENAI_API_KEY` or `api_keys.openai`. Give it its own key with
+`api_key_env` or `api_keys["company-gateway"]` (the `--setup` screen stores it
+there); with neither, it is sent an empty key. A custom entry whose name is itself a built-in name (e.g. `openai`)
+keeps the built-in key lookup.
 
 ### Config-level API keys
 

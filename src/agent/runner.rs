@@ -14,6 +14,7 @@ use crate::event::{AgentEvent, BtwEvent};
 use crate::extras::hooks::LoopInfo;
 use crate::retry::{self, RetryConfig};
 use crate::session::{MessageRole, Session};
+use crate::ui::state::TurnUsage;
 
 pub struct AgentRunner {
     pub event_rx: mpsc::Receiver<AgentEvent>,
@@ -268,9 +269,12 @@ pub fn spawn_agent(
 ) -> AgentRunner {
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(32);
 
+    // The global subagent sink holds only a weak handle (see
+    // `set_subagent_event_tx`), so it never keeps this channel open on its own.
     #[cfg(feature = "subagents")]
-    crate::extras::subagents::set_subagent_event_tx(event_tx.clone());
+    crate::extras::subagents::set_subagent_event_tx(&event_tx);
 
+    let watcher_tx = event_tx.clone();
     let join = tokio::spawn(async move {
         tracing::debug!(
             "spawn_agent: prompt_len={}, media={}, history_len={}, max_attempts={}",
@@ -292,6 +296,10 @@ pub fn spawn_agent(
         let mut consecutive_stop_blocks: u32 = 0;
         #[cfg(feature = "hooks")]
         const MAX_STOP_BLOCKS: u32 = 8;
+        // Usage of the most recent provider call, across Stop-hook
+        // continuations: its prompt size is the real context size, which is
+        // what `Done` carries for calibration.
+        let mut last_call = TurnUsage::default();
 
         loop {
             let mut stream = match start_stream(
@@ -388,14 +396,20 @@ pub fn spawn_agent(
                             usage.input_tokens,
                             usage.output_tokens,
                         );
+                        last_call = TurnUsage {
+                            input_tokens: usage.input_tokens.unwrap_or(0),
+                            output_tokens: usage.output_tokens.unwrap_or(0),
+                            cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
+                            cache_creation_input_tokens: usage
+                                .cache_creation_input_tokens
+                                .unwrap_or(0),
+                        };
                         let _ = event_tx
                             .send(AgentEvent::CompletionCall {
-                                input_tokens: usage.input_tokens.unwrap_or(0),
-                                output_tokens: usage.output_tokens.unwrap_or(0),
-                                cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
-                                cache_creation_input_tokens: usage
-                                    .cache_creation_input_tokens
-                                    .unwrap_or(0),
+                                input_tokens: last_call.input_tokens,
+                                output_tokens: last_call.output_tokens,
+                                cached_input_tokens: last_call.cached_input_tokens,
+                                cache_creation_input_tokens: last_call.cache_creation_input_tokens,
                             })
                             .await;
                     }
@@ -425,7 +439,6 @@ pub fn spawn_agent(
             if !res.messages.is_empty() {
                 conversation.extend(res.messages.iter().cloned());
             }
-            let usage = res.usage();
 
             if !res.output().is_empty() {
                 #[cfg(feature = "hooks")]
@@ -456,10 +469,7 @@ pub fn spawn_agent(
                 let _ = event_tx
                     .send(AgentEvent::Done {
                         response: CompactString::from(res.output()),
-                        input_tokens: usage.input_tokens.unwrap_or(0),
-                        output_tokens: usage.output_tokens.unwrap_or(0),
-                        cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
-                        cache_creation_input_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+                        last_call,
                     })
                     .await;
                 return;
@@ -481,9 +491,42 @@ pub fn spawn_agent(
         }
     });
 
+    let abort_handle = join.abort_handle();
+    tokio::spawn(watch_agent_task(join, watcher_tx));
+
     AgentRunner {
         event_rx,
-        abort_handle: join.abort_handle(),
+        abort_handle,
+    }
+}
+
+/// Message delivered when the agent task dies without sending `Done`/`Error`.
+pub(crate) const AGENT_TASK_PANICKED: &str = "agent task panicked; the turn was aborted";
+pub(crate) const AGENT_TASK_CANCELLED: &str = "agent task was cancelled";
+
+/// Waits for the agent task and turns an abnormal end (panic or abort) into an
+/// [`AgentEvent::Error`], so the consumer never waits forever for a terminal
+/// event. A normal return has already sent `Done`/`Error` itself. Once the
+/// task is gone the global subagent sink is cleared too, so nothing can keep
+/// the finished run's channel alive.
+pub(crate) async fn watch_agent_task(
+    join: tokio::task::JoinHandle<()>,
+    event_tx: mpsc::Sender<AgentEvent>,
+) {
+    let result = join.await;
+    #[cfg(feature = "subagents")]
+    crate::extras::subagents::clear_subagent_event_tx(&event_tx);
+    if let Err(e) = result {
+        let msg = if e.is_panic() {
+            tracing::error!("agent task panicked: {e}");
+            AGENT_TASK_PANICKED
+        } else {
+            AGENT_TASK_CANCELLED
+        };
+        // An aborted run's receiver is usually gone already; that's fine.
+        let _ = event_tx
+            .send(AgentEvent::Error(CompactString::from(msg)))
+            .await;
     }
 }
 
@@ -575,7 +618,7 @@ pub async fn run_print_with_ceiling(
     #[cfg(feature = "subagents")]
     let (subagent_tx, mut subagent_rx) = mpsc::channel::<AgentEvent>(32);
     #[cfg(feature = "subagents")]
-    crate::extras::subagents::set_subagent_event_tx(subagent_tx.clone());
+    crate::extras::subagents::set_subagent_event_tx(&subagent_tx);
     #[cfg(feature = "subagents")]
     let _subagent_tx = subagent_tx;
     #[cfg(feature = "subagents")]

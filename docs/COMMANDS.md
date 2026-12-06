@@ -24,7 +24,7 @@ All slash commands are available from the TUI input prompt.
 | `/rename <name>` | Rename the current session. |
 | `/history` | Show global chat history (last 10 entries across sessions). |
 | `/export [file]` | Export the current session to a standalone HTML page (default `zerostack-session-<id>.html`), or to JSONL when the file ends in `.jsonl`. Requires the `export` feature (enable with `--features export`). |
-| `/import <file>` | Import a session from a JSONL export (or a native session JSON file), save it, and load it. Requires the `export` feature (enable with `--features export`). |
+| `/import <file>` | Import a session from a JSONL export (or a native session JSON file), save it, and load it. The import always gets a fresh session id (it never overwrites an existing session) and starts with an empty permission allowlist, so an imported file cannot pre-approve tools. Requires the `export` feature (enable with `--features export`). |
 | `/share` | Upload the HTML export as a secret GitHub gist and print the URL. Requires `GITHUB_TOKEN` or `GH_TOKEN` and the `export` feature (enable with `--features export`). |
 | `/queue` | List input queued while the agent is busy (same as `/queue ls`). |
 | `/queue clear` | Empty the queue. |
@@ -260,7 +260,8 @@ message, and after the response restores the previous prompt and
 | -------- | ------ |
 | `Enter` | Send message. |
 | `Alt+Enter` / `Shift+Enter` | Insert newline. |
-| `Ctrl+C` / `Ctrl+D` | Cancel current agent response or quit. |
+| `Ctrl+C` | Cancel the running agent (or an in-flight `/btw`). When idle, clears the input if it holds text; quits only when the input is empty. |
+| `Ctrl+D` | Delete the character under the cursor when the input holds text. On an empty input: cancel the running agent, or quit when idle. |
 | `Ctrl+W` | Delete word backwards. |
 | `Ctrl+U` / `Ctrl+K` | Delete to start / end of line. |
 | `Ctrl+Y` | Yank (paste) the most recently deleted text. |

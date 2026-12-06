@@ -146,7 +146,7 @@ Here is some keybindings to speed up your coding experience:
 | `Ctrl+G` | Open input in `$EDITOR` |
 | `Ctrl+H` | Launches `lazygit` (disable with `--disable-lazygit`)
 | `Ctrl+S` | Force-save session |
-| `Ctrl+C` | Interrupt the agent |
+| `Ctrl+C` | Interrupt the agent; when idle, clear the input (quit if it is already empty) |
 | `PgUp` / `PgDn` | Scroll chat |
 | `Home` / `End` | Jump to top/bottom |
 
@@ -157,9 +157,11 @@ If you want to use zerostack from scripts, from other programs, or if you just w
 | Flag | Action |
 | ---- | ------ |
 | `-p <msg>` | Sends a message |
-| `-c` | Continues from last open session |
+| `-c` | Continues from last open session (warns and starts a new one if none is found) |
 | `--name <name>` | Set a name for the new session |
 | `--session <id-or-name>` | Load session by ID prefix or name |
+
+A resumed session (`-c` or `--session`, in the TUI and with `-p`) keeps the provider and model it was using; startup fails with a clear error if that provider is no longer configured. Passing `--provider`, `--model` or `--quick-model` explicitly overrides them and the session continues with the new provider/model.
 | `--read-only` | Only reads files |
 | `--yolo` | No limitations given to the agent |
 | `--sandbox` | Run the agent inside a sandbox (Experimental) |

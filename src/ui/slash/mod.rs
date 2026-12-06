@@ -7,7 +7,7 @@ mod hooks;
 // `pub`: the headless [`Engine`](crate::engine::Engine) spawns the same
 // deferred AGENTS.md-creation prompt as the TUI.
 pub mod init;
-mod memory;
+pub(crate) mod memory;
 mod outcome;
 mod providers;
 // `pub`: the headless [`Engine`](crate::engine::Engine) spawns the same
