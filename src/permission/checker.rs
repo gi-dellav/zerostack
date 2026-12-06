@@ -287,7 +287,14 @@ impl PermissionChecker {
                 if matched.is_empty() && self.is_path_tool(tool) && !external {
                     Action::Allow
                 } else if matched.is_empty() && a == Action::Allow && external {
-                    self.match_ext_dir(resolved_path).unwrap_or(Action::Ask)
+                    match self.match_ext_dir(resolved_path) {
+                        Some(action) => action,
+                        // Scratch output under the system temp directory is
+                        // not the user's data, so it is not an escape from
+                        // the project. Deny rules were already applied.
+                        None if tool == "write" && is_temp_path(resolved_path) => Action::Allow,
+                        None => Action::Ask,
+                    }
                 } else {
                     a
                 }
@@ -815,6 +822,20 @@ fn is_plan_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.starts_with("PLAN") && name.ends_with(".md"))
+}
+
+/// True when `resolved` lies inside the system temp directory. Both the
+/// literal and the canonical form are checked because `resolved` is
+/// symlink-resolved while `temp_dir()` may not be (`/tmp` → `/private/tmp`
+/// on macOS).
+fn is_temp_path(resolved: &str) -> bool {
+    fn under(root: &Path, path: &str) -> bool {
+        let root = root.to_string_lossy();
+        let root = root.trim_end_matches('/');
+        !root.is_empty() && (path == root || path.starts_with(&format!("{root}/")))
+    }
+    let tmp = std::env::temp_dir();
+    under(&tmp, resolved) || tmp.canonicalize().is_ok_and(|c| under(&c, resolved))
 }
 
 fn is_read_equivalent_mcp(input: &str) -> bool {

@@ -285,8 +285,10 @@ covered by the rule that allowed the command word:
   the mode:
   - `standard`: each written file is checked like a `write` tool call. Inside
     the project it is allowed (`echo x > out.txt`, `cargo test >> log.txt`);
-    outside the project, or when the target contains an expansion
-    (`> "$HOME/f"`), it asks; `write` deny rules apply;
+    inside the system temp directory it is allowed as scratch output
+    (`cat > /tmp/note.txt <<'EOF'`, `echo x &> /tmp/f`); elsewhere, or when
+    the target contains an expansion (`> "$HOME/f"`), it asks; `write` and
+    `external_directory` deny rules apply everywhere, temp directory included;
   - `guarded`: prompts;
   - `yolo`: allowed;
   - `readonly`/`planwrite`: denied.
@@ -1392,8 +1394,8 @@ processes the input as a normal message.
 
 | Transition | Default | Description |
 |-----------|---------|-------------|
-| `brainstorm-to-plan` | `true` | After brainstorming, prompt to move to planning |
-| `plan-to-code` | `true` | After planning, prompt to start coding |
+| `brainstorm-to-plan` | `false` | After brainstorming, prompt to move to planning |
+| `plan-to-code` | `false` | After planning, prompt to start coding |
 | `code-to-review` | `false` | After coding, prompt to run a review |
 
 ### TOML
@@ -1404,6 +1406,8 @@ brainstorm-to-plan = true
 plan-to-code = true
 code-to-review = false
 ```
+
+Every transition is off by default; enable the ones you want.
 
 ### YAML
 

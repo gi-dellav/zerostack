@@ -165,10 +165,12 @@ pub struct ChainConfig {
 }
 
 impl Default for ChainConfig {
+    /// Every transition is opt-in: the chain prompts are off until the user
+    /// asks for them.
     fn default() -> Self {
         Self {
-            brainstorm_to_plan: true,
-            plan_to_code: true,
+            brainstorm_to_plan: false,
+            plan_to_code: false,
             code_to_review: false,
         }
     }

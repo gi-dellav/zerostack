@@ -410,8 +410,9 @@ fn bash_tool(permission: Option<PermCheck>) -> BashTool {
 
 #[tokio::test]
 async fn bash_tool_without_prompt_channel_refuses_forced_ask() {
-    let marker = std::env::temp_dir().join(format!("zerostack-permbash-{}", std::process::id()));
-    let _ = std::fs::remove_file(&marker);
+    // Outside the project *and* outside the temp dir, so the write asks.
+    let marker = std::path::PathBuf::from("/home/user")
+        .join(format!("zerostack-permbash-{}.txt", std::process::id()));
     let permission: PermCheck = Arc::new(Mutex::new(checker(SecurityMode::Standard)));
     let err = bash_tool(Some(permission))
         .call(
@@ -625,9 +626,22 @@ fn standard_mode_asks_for_redirection_outside_project() {
         "echo x >> /etc/hosts",
         "echo x > ../outside.txt",
         "echo x > \"$HOME/f\"",
-        "echo x &> /tmp/f",
     ] {
         assert_eq!(verdict(&mut c, cmd), CheckResult::Ask, "{cmd}");
+    }
+}
+
+#[test]
+fn standard_mode_allows_scratch_writes_in_temp_dir() {
+    let mut c = checker(SecurityMode::Standard);
+    let tmp = std::env::temp_dir();
+    let path = tmp.join("zerostack-bash-scratch.txt");
+    for cmd in [
+        format!("echo x &> {}", path.display()),
+        format!("cat > {} <<'EOF'\nhello\nEOF", path.display()),
+        format!("printf '%s\\n' a b >> {}", path.display()),
+    ] {
+        assert_eq!(verdict(&mut c, &cmd), CheckResult::Allowed, "{cmd}");
     }
 }
 

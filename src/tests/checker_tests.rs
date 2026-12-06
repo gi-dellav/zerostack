@@ -1120,8 +1120,75 @@ fn guarded_respects_explicit_config_deny() {
 fn standard_external_path_with_default_allow_asks() {
     // Default allow (no config override) + external path = Ask
     let mut checker = make_checker(SecurityMode::Standard);
-    let result = checker.check_path("write", "/tmp/outside.txt");
+    let result = checker.check_path("write", "/home/user/outside.txt");
     assert!(matches!(result, CheckResult::Ask));
+}
+
+#[test]
+fn standard_write_to_temp_dir_is_allowed() {
+    // Scratch files are not the user's data: no outside-the-project prompt.
+    let mut checker = make_checker(SecurityMode::Standard);
+    let path = std::env::temp_dir().join("zerostack-perm-scratch.txt");
+    let result = checker.check_path("write", &path.to_string_lossy());
+    assert!(
+        matches!(result, CheckResult::Allowed),
+        "expected Allowed for temp-dir write, got {:?}",
+        result
+    );
+}
+
+#[test]
+fn standard_redirect_target_in_temp_dir_is_allowed() {
+    let mut checker = make_checker(SecurityMode::Standard);
+    let path = std::env::temp_dir().join("zerostack-perm-scratch.txt");
+    let result = checker.check_redirect_target(&path.to_string_lossy());
+    assert!(
+        matches!(result, CheckResult::Allowed),
+        "expected Allowed for temp-dir redirect target, got {:?}",
+        result
+    );
+}
+
+#[test]
+fn standard_redirect_target_outside_temp_dir_still_asks() {
+    let mut checker = make_checker(SecurityMode::Standard);
+    assert!(matches!(
+        checker.check_redirect_target("/home/user/outside.txt"),
+        CheckResult::Ask
+    ));
+}
+
+#[test]
+fn standard_temp_dir_write_deny_rule_still_wins() {
+    let rule = format!("{}/secret/**", std::env::temp_dir().to_string_lossy());
+    let config = PermissionConfig {
+        external_directory: Some([(rule, Action::Deny)].into()),
+        ..PermissionConfig::default()
+    };
+    let configs = configs_from(config);
+    let mut checker = PermissionChecker::new(
+        &configs,
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    let path = std::env::temp_dir().join("secret/key.txt");
+    let result = checker.check_path("write", &path.to_string_lossy());
+    assert!(
+        matches!(result, CheckResult::Denied(_)),
+        "expected Denied for temp-dir deny rule, got {:?}",
+        result
+    );
+}
+
+#[test]
+fn standard_read_of_temp_dir_still_asks() {
+    let mut checker = make_checker(SecurityMode::Standard);
+    let path = std::env::temp_dir().join("zerostack-perm-scratch.txt");
+    assert!(matches!(
+        checker.check_path("read", &path.to_string_lossy()),
+        CheckResult::Ask
+    ));
 }
 
 // --- YOLO: standard mode fallback for unknown commands ---
@@ -2068,9 +2135,10 @@ fn symlinked_directory_to_outside_is_external_even_for_new_files() {
 #[test]
 fn dangling_symlink_to_outside_is_external() {
     let proj = ScratchDir::new("dangle-proj");
-    let outside = ScratchDir::new("dangle-out");
+    // A dangling target outside the project and outside the temp directory:
+    // writes there are not scratch output, so they ask.
     std::os::unix::fs::symlink(
-        outside.path().join("not-yet.txt"),
+        "/home/user/dangle-out/not-yet.txt",
         proj.path().join("innocent.txt"),
     )
     .unwrap();
@@ -2113,10 +2181,8 @@ fn allow_rule_does_not_follow_symlink_out_of_allowed_tree() {
 #[test]
 fn planwrite_refuses_plan_file_symlinked_outside() {
     let proj = ScratchDir::new("plan-proj");
-    let outside = ScratchDir::new("plan-out");
-    std::fs::write(outside.path().join(".bashrc"), "# rc").unwrap();
-    std::os::unix::fs::symlink(outside.path().join(".bashrc"), proj.path().join("PLAN.md"))
-        .unwrap();
+    let outside = "/home/user/plan-out";
+    std::os::unix::fs::symlink(format!("{outside}/.bashrc"), proj.path().join("PLAN.md")).unwrap();
     let mut checker = checker_in(
         proj.path(),
         PermissionConfig::default(),
@@ -2132,7 +2198,7 @@ fn planwrite_refuses_plan_file_symlinked_outside() {
     );
     // A PLAN file outside the project is not a plan file either.
     assert!(matches!(
-        checker.check_path("write", &outside.path().join("PLAN.md").to_string_lossy()),
+        checker.check_path("write", &format!("{outside}/PLAN.md")),
         CheckResult::Denied(_)
     ));
 }
