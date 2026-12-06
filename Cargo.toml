@@ -30,7 +30,7 @@ memory = []
 subagents = []
 archmd = []
 multithread = ["tokio/rt-multi-thread"]  
-multimodal = ["rig/image", "dep:base64"]
+multimodal = ["dep:base64"]
 pdf = ["multimodal", "dep:lopdf"]
 advisor = []
 hooks = ["dep:sha2"]
@@ -38,8 +38,8 @@ lsp = ["dep:lsp-types"]
 rtk = []
 
 [dependencies]
-rig = { version = "0.46" }
-rmcp = { version = "3.9", optional = true, default-features = false, features = [
+rig = { version = "0.47" }
+rmcp = { version = "3.12", optional = true, default-features = false, features = [
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
@@ -72,19 +72,19 @@ dirs = "7"
 compact_str = { version = "0.10", features = ["serde"] }
 smallvec = "1"
 regex = "1"
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11", optional = true }
 unicode-width = "0.2"
 ignore = "0.4"
 pulldown-cmark = "0.13"
 include_dir = "0.7"
 http = { version = "1", optional = true }
 shell-words = "1.1"
-agent-client-protocol = { version = "5.1.0", optional = true, features = ["stdio"] }
+agent-client-protocol = { version = "5.6", optional = true, features = ["stdio"] }
 blocking = { version = "1", optional = true }
 lsp-types = { version = "0.97", optional = true }
 mimalloc = { version = "0.1", default-features = false }
 base64 = { version = "0.23", optional = true }
-lopdf = { version = "0.47", optional = true }
+lopdf = { version = "0.48", optional = true }
 
 [dev-dependencies]
 # Adds rig-core's `test_utils` module (scripted `CompletionModel` test
@@ -95,7 +95,7 @@ lopdf = { version = "0.47", optional = true }
 # recompiled between them. That is the accepted cost of a test-only feature;
 # folding `test-utils` into the release dep to skip the rebuild would instead
 # ship dead test code in the binary.
-rig = { version = "0.46", features = ["test-utils"] }
+rig = { version = "0.47", features = ["test-utils"] }
 
 [profile.dev]
 opt-level = 1
