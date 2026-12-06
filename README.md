@@ -256,7 +256,7 @@ Built-in prompts:
 | **`refactor`**        | Refactoring mode — restructures code for design and maintainability while preserving behavior |
 | **`autoconfig`**      | Configuration mode — reads docs and edits your config/prompts, writes no code |
 | **`orchestrator`**    | Orchestration mode — combines direct tool use with parallel `zerostack` subprocess invocations for heavier work |
-| **`write-text`**      | Technical-writing mode — drafts and reviews unambiguous text in Simplified Technical English |
+| **`write-text`**      | Writing mode — drafts, reviews, and edits clear, readable prose with a human voice (docs, tutorials, READMEs, reports) |
 | **`tutor`**           | Socratic tutoring mode — diagnostic placement, 0-5 skill map, spaced review, mastery assessment |
 
 You can also create custom prompts by placing markdown files in
