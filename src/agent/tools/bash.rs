@@ -938,7 +938,7 @@ pub(crate) fn decide_bash_check(
     let mut combined = result;
     for target in write_targets {
         let verdict = match target {
-            Some(path) => checker.check_redirect_target(path),
+            Some(path) => checker.check_path("write", path),
             None => CheckResult::Ask,
         };
         match verdict {

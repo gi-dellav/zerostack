@@ -70,12 +70,22 @@ impl PermissionChecker {
             let Some(tp) = tool_perm else { continue };
             let mut entries = Vec::new();
             match tp {
-                // A simple `tool = "<action>"` rule covers every input,
-                // including paths and commands containing `/`.
-                ToolPerm::Simple(action) => entries.push((Pattern::any(), *action)),
+                ToolPerm::Simple(action) => {
+                    let pat = if is_regex {
+                        Pattern::new_regex(".*")
+                    } else {
+                        Pattern::new("*")
+                    };
+                    entries.push((pat, *action));
+                }
                 ToolPerm::Granular(map) => {
                     for (pat, action) in map {
-                        entries.push((Pattern::for_rule(pat, is_regex, *action), *action));
+                        let pat = if is_regex {
+                            Pattern::new_regex(pat)
+                        } else {
+                            Pattern::new(pat)
+                        };
+                        entries.push((pat, *action));
                     }
                 }
             }
@@ -117,7 +127,7 @@ impl PermissionChecker {
                 for (tool, patterns) in map {
                     let entry = rules.entry(tool.clone()).or_default();
                     for pat in patterns {
-                        entry.push((Pattern::for_rule(pat, false, action), action));
+                        entry.push((Pattern::new(pat), action));
                     }
                 }
             }
@@ -130,7 +140,7 @@ impl PermissionChecker {
         if !rules.contains_key("bash") {
             let mut defaults = Vec::new();
             for (pat, action) in crate::permission::default_bash_rules() {
-                defaults.push((Pattern::for_rule(pat, false, action), action));
+                defaults.push((Pattern::new(pat), action));
             }
             rules.insert("bash".to_string(), defaults);
         }
@@ -139,7 +149,7 @@ impl PermissionChecker {
             rules
                 .entry(tool.to_string())
                 .or_default()
-                .push((Pattern::for_rule(regex, true, Action::Deny), Action::Deny));
+                .push((Pattern::new_regex(regex), Action::Deny));
         }
 
         let ext_dir_rules = configs
@@ -148,7 +158,7 @@ impl PermissionChecker {
             .as_ref()
             .map(|map| {
                 map.iter()
-                    .map(|(pat, action)| (Pattern::for_rule(pat, false, *action), *action))
+                    .map(|(pat, action)| (Pattern::new(pat), *action))
                     .collect()
             })
             .unwrap_or_default();
@@ -254,9 +264,7 @@ impl PermissionChecker {
         &self,
         tool: &str,
         matched: &SmallVec<[Action; 4]>,
-        resolved_path: &str,
-        external: bool,
-        plan_file: bool,
+        abs_path: &str,
     ) -> Action {
         let base = matched.last().copied();
         match self.mode {
@@ -269,7 +277,9 @@ impl PermissionChecker {
                 }
             }),
             SecurityMode::PlanWrite => base.unwrap_or_else(|| {
-                if self.is_read_tool(tool) || (matches!(tool, "write" | "edit") && plan_file) {
+                if self.is_read_tool(tool)
+                    || (matches!(tool, "write" | "edit") && is_plan_file(abs_path))
+                {
                     Action::Allow
                 } else {
                     Action::Deny
@@ -284,17 +294,14 @@ impl PermissionChecker {
             }),
             SecurityMode::Standard => {
                 let a = base.unwrap_or(self.default_action);
-                if matched.is_empty() && self.is_path_tool(tool) && !external {
+                if matched.is_empty() && self.is_path_tool(tool) && !self.is_external_path(abs_path)
+                {
                     Action::Allow
-                } else if matched.is_empty() && a == Action::Allow && external {
-                    match self.match_ext_dir(resolved_path) {
-                        Some(action) => action,
-                        // Scratch output under the system temp directory is
-                        // not the user's data, so it is not an escape from
-                        // the project. Deny rules were already applied.
-                        None if tool == "write" && is_temp_path(resolved_path) => Action::Allow,
-                        None => Action::Ask,
-                    }
+                } else if matched.is_empty()
+                    && a == Action::Allow
+                    && self.is_external_path(abs_path)
+                {
+                    self.match_ext_dir(abs_path).unwrap_or(Action::Ask)
                 } else {
                     a
                 }
@@ -396,61 +403,23 @@ impl PermissionChecker {
     }
 
     pub fn check_path(&mut self, tool: &str, path: &str) -> CheckResult {
-        self.check_path_inner(tool, path, true)
-    }
-
-    /// Checks the root directory of a search tool (`grep`, `find_files`) as
-    /// a `read` of that path: read deny rules, the session allowlist and the
-    /// outside-the-project Ask apply. Unlike [`Self::check_path`], it neither
-    /// feeds doom-loop detection (the search tool's own `check` already did)
-    /// nor consumes a hook one-shot verdict meant for a `read` call.
-    pub fn check_search_root(&mut self, path: &str) -> CheckResult {
-        self.check_path_inner("read", path, false)
-    }
-
-    /// Checks a file a bash command writes through output redirection
-    /// (`> f`, `>> f`) as a `write` of that path: write deny rules, the
-    /// session allowlist and the outside-the-project Ask apply. Like
-    /// [`Self::check_search_root`], it neither feeds doom-loop detection nor
-    /// consumes a hook one-shot verdict.
-    pub fn check_redirect_target(&mut self, path: &str) -> CheckResult {
-        self.check_path_inner("write", path, false)
-    }
-
-    fn check_path_inner(&mut self, tool: &str, path: &str, primary: bool) -> CheckResult {
         tracing::debug!("perm check path: tool={}, path={}", tool, path);
         if tool == "todo_write" {
             return CheckResult::Allowed;
         }
 
-        let forms = PathForms::new(path, &self.working_dir);
-        let PathForms {
-            expanded,
-            policy,
-            cwd_resolved,
-            grant_inputs,
-            ..
-        } = &forms;
-        let resolved = policy.resolved.to_string_lossy().to_string();
+        let expanded = crate::fs::expand_tilde(path);
+        let abs_path = resolve_absolute(&expanded, &self.working_dir);
 
         // Deny rules first — security baseline, cannot be bypassed.
-        let mut deny_inputs = forms.deny_inputs();
-        if !primary {
-            // A search root is read recursively: `dir/**` must deny `dir`.
-            deny_inputs.extend(forms.deny_inputs().into_iter().map(|s| format!("{s}/")));
-        }
-        let deny_refs: SmallVec<[&str; 16]> = deny_inputs.iter().map(String::as_str).collect();
-        if self.matches_deny_rule(tool, &deny_refs) {
+        if self.matches_deny_rule(tool, &[&abs_path, &expanded]) {
             return CheckResult::Denied("Blocked by deny rule".to_string());
         }
         #[cfg(feature = "hooks")]
-        if primary && let Some(result) = self.take_pending_one_shot(tool) {
+        if let Some(result) = self.take_pending_one_shot(tool) {
             return result;
         }
-        if grant_inputs
-            .iter()
-            .any(|inp| self.is_session_allowed(tool, inp))
-        {
+        if self.is_session_allowed(tool, &expanded) || self.is_session_allowed(tool, &abs_path) {
             return CheckResult::Allowed;
         }
 
@@ -459,44 +428,14 @@ impl PermissionChecker {
             && let Some(rules) = self.rules.get(tool)
         {
             for (pattern, action) in rules {
-                if grant_inputs.iter().any(|inp| pattern.matches(inp)) {
+                if pattern.matches(&abs_path) || pattern.matches(&expanded) {
                     matched.push(*action);
                 }
             }
         }
 
-        let external = !policy.resolved.starts_with(cwd_resolved);
-        let plan_file =
-            !external && is_plan_file(&policy.lexical) && is_plan_file(&policy.resolved);
-        let action = self.resolve_path_action(tool, &matched, &resolved, external, plan_file);
-        if !primary {
-            return match action {
-                Action::Allow => CheckResult::Allowed,
-                Action::Ask => CheckResult::Ask,
-                Action::Deny => CheckResult::Denied("Blocked by permission rules".to_string()),
-            };
-        }
-        self.doom_loop_check(tool, expanded, action)
-    }
-
-    /// A snapshot of the `tool` deny rules for filtering many paths without
-    /// holding the checker lock (e.g. every file a `grep` walk visits).
-    /// `None` when no deny rule applies, so callers can skip filtering.
-    pub fn path_deny_filter(&self, tool: &str) -> Option<PathDenyFilter> {
-        if !self.apply_rules() {
-            return None;
-        }
-        let patterns: Vec<Pattern> = self
-            .rules
-            .get(tool)?
-            .iter()
-            .filter(|(_, a)| *a == Action::Deny)
-            .map(|(p, _)| p.clone())
-            .collect();
-        (!patterns.is_empty()).then(|| PathDenyFilter {
-            patterns,
-            working_dir: self.working_dir.clone(),
-        })
+        let action = self.resolve_path_action(tool, &matched, &abs_path);
+        self.doom_loop_check(tool, &expanded, action)
     }
 
     /// Check whether any deny rule matches the given inputs. Deny rules are
@@ -579,6 +518,22 @@ impl PermissionChecker {
         matches!(tool, "read" | "write" | "edit" | "list_dir")
     }
 
+    fn is_external_path(&self, path_str: &str) -> bool {
+        let p = Path::new(path_str);
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(&self.working_dir).join(p)
+        };
+        let cwd = Path::new(&self.working_dir);
+        // Canonicalize to resolve symlinks before checking. If canonicalization
+        // fails (e.g. path doesn't exist yet), fall back to syntactic normalize
+        // so we still catch `..` traversal.
+        let normalized = p.canonicalize().unwrap_or_else(|_| normalize_path(&p));
+        let normalized_cwd = cwd.canonicalize().unwrap_or_else(|_| normalize_path(cwd));
+        !normalized.starts_with(&normalized_cwd)
+    }
+
     fn match_ext_dir(&self, path_str: &str) -> Option<Action> {
         for (pattern, action) in &self.ext_dir_rules {
             if pattern.matches(path_str) {
@@ -628,180 +583,6 @@ fn resolve_absolute(path: &str, working_dir: &str) -> String {
     }
 }
 
-/// Every spelling of a tool's path argument that permission rules are
-/// matched against.
-struct PathForms {
-    /// As given, with `~` expanded.
-    expanded: String,
-    /// Joined with the working directory, otherwise untouched.
-    raw_abs: String,
-    policy: PolicyPath,
-    cwd_resolved: PathBuf,
-    /// Forms of the *resolved* location used to match rules that grant
-    /// access (allow rules, session allowlist): the physical absolute path
-    /// and, when it lies inside the project, the project-relative path and
-    /// its spelling under the configured working directory. The lexical
-    /// spelling is deliberately NOT used here: `src/link/x` with
-    /// `link -> /etc` must not be covered by an allow on `src/**`.
-    grant_inputs: SmallVec<[String; 4]>,
-}
-
-impl PathForms {
-    fn new(path: &str, working_dir: &str) -> Self {
-        let expanded = crate::fs::expand_tilde(path);
-        let raw_abs = resolve_absolute(&expanded, working_dir);
-        let policy = resolve_for_policy(&expanded, working_dir);
-        let cwd_resolved = resolve_for_policy(working_dir, working_dir).resolved;
-        let resolved = policy.resolved.to_string_lossy().to_string();
-        let mut grant_inputs: SmallVec<[String; 4]> = SmallVec::new();
-        if let Ok(rel) = policy.resolved.strip_prefix(&cwd_resolved) {
-            let mapped = Path::new(working_dir)
-                .join(rel)
-                .to_string_lossy()
-                .to_string();
-            if mapped != resolved {
-                grant_inputs.push(mapped);
-            }
-            let rel = rel.to_string_lossy().to_string();
-            if !rel.is_empty() {
-                grant_inputs.push(rel);
-            }
-        }
-        grant_inputs.insert(0, resolved);
-        PathForms {
-            expanded,
-            raw_abs,
-            policy,
-            cwd_resolved,
-            grant_inputs,
-        }
-    }
-
-    /// Deny rules are checked against every spelling: as typed, joined,
-    /// lexically normalised and fully resolved (so `/tmp/../etc/shadow` and
-    /// a symlink into `/etc` both hit an `/etc/**` deny).
-    fn deny_inputs(&self) -> Vec<String> {
-        let mut v = vec![
-            self.expanded.clone(),
-            self.raw_abs.clone(),
-            self.policy.lexical.to_string_lossy().to_string(),
-        ];
-        v.extend(self.grant_inputs.iter().cloned());
-        v
-    }
-}
-
-/// Snapshot of one tool's deny rules (see
-/// [`PermissionChecker::path_deny_filter`]).
-#[derive(Debug, Clone)]
-pub struct PathDenyFilter {
-    patterns: Vec<Pattern>,
-    working_dir: String,
-}
-
-impl PathDenyFilter {
-    /// `true` when any deny rule matches any spelling of `path`.
-    pub fn is_denied(&self, path: &Path) -> bool {
-        let forms = PathForms::new(&path.to_string_lossy(), &self.working_dir);
-        let inputs = forms.deny_inputs();
-        self.patterns
-            .iter()
-            .any(|p| inputs.iter().any(|i| p.matches(i)))
-    }
-}
-
-/// The locations a tool's path argument refers to, for policy decisions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PolicyPath {
-    /// `~`-expanded, joined with the working directory, `.`/`..` removed
-    /// lexically. No filesystem access.
-    pub lexical: PathBuf,
-    /// The physical location: every existing symlink on the way (including a
-    /// dangling final symlink, which a write would follow) is resolved and
-    /// `..` is applied after resolution, as the OS does. Components that do
-    /// not exist yet are re-appended as written.
-    pub resolved: PathBuf,
-}
-
-/// Resolves `path` (relative to `cwd`) for permission checks. See
-/// [`PolicyPath`].
-pub fn resolve_for_policy(path: &str, cwd: &str) -> PolicyPath {
-    let expanded = crate::fs::expand_tilde(path);
-    let p = Path::new(&expanded);
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(&crate::fs::expand_tilde(cwd)).join(p)
-    };
-    PolicyPath {
-        lexical: normalize_path(&joined),
-        resolved: resolve_physical(&joined),
-    }
-}
-
-/// Maximum number of symlinks followed while resolving one path (Linux's
-/// `MAXSYMLINKS`).
-const MAX_SYMLINK_HOPS: usize = 40;
-
-/// Like `realpath(3)`, but tolerates missing components: walks `path`
-/// component by component, following each symlink found (even when its target
-/// does not exist) and applying `..` to the already-resolved prefix.
-fn resolve_physical(path: &Path) -> PathBuf {
-    use std::collections::VecDeque;
-    use std::ffi::OsString;
-    use std::path::Component;
-
-    enum Part {
-        Root(OsString),
-        Parent,
-        Normal(OsString),
-    }
-    fn parts(p: &Path) -> impl Iterator<Item = Part> + '_ {
-        p.components().filter_map(|c| match c {
-            Component::Prefix(_) | Component::RootDir => Some(Part::Root(c.as_os_str().into())),
-            Component::CurDir => None,
-            Component::ParentDir => Some(Part::Parent),
-            Component::Normal(n) => Some(Part::Normal(n.into())),
-        })
-    }
-
-    let mut queue: VecDeque<Part> = parts(path).collect();
-    let mut result = PathBuf::new();
-    let mut hops = 0usize;
-    while let Some(part) = queue.pop_front() {
-        match part {
-            Part::Root(r) => result.push(r),
-            Part::Parent => {
-                result.pop();
-            }
-            Part::Normal(name) => {
-                let candidate = result.join(&name);
-                let is_link = std::fs::symlink_metadata(&candidate)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                let target = if is_link && hops < MAX_SYMLINK_HOPS {
-                    std::fs::read_link(&candidate).ok()
-                } else {
-                    None
-                };
-                match target {
-                    Some(target) => {
-                        hops += 1;
-                        if target.is_absolute() {
-                            result = PathBuf::new();
-                        }
-                        for p in parts(&target).collect::<Vec<_>>().into_iter().rev() {
-                            queue.push_front(p);
-                        }
-                    }
-                    None => result = candidate,
-                }
-            }
-        }
-    }
-    result
-}
-
 fn normalize_path(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -818,24 +599,11 @@ fn normalize_path(path: &Path) -> PathBuf {
     result
 }
 
-fn is_plan_file(path: &Path) -> bool {
-    path.file_name()
+fn is_plan_file(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.starts_with("PLAN") && name.ends_with(".md"))
-}
-
-/// True when `resolved` lies inside the system temp directory. Both the
-/// literal and the canonical form are checked because `resolved` is
-/// symlink-resolved while `temp_dir()` may not be (`/tmp` → `/private/tmp`
-/// on macOS).
-fn is_temp_path(resolved: &str) -> bool {
-    fn under(root: &Path, path: &str) -> bool {
-        let root = root.to_string_lossy();
-        let root = root.trim_end_matches('/');
-        !root.is_empty() && (path == root || path.starts_with(&format!("{root}/")))
-    }
-    let tmp = std::env::temp_dir();
-    under(&tmp, resolved) || tmp.canonicalize().is_ok_and(|c| under(&c, resolved))
 }
 
 fn is_read_equivalent_mcp(input: &str) -> bool {

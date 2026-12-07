@@ -305,34 +305,6 @@ pub async fn check_perm_path(
     resolve_path_check(permission, ask_tx, tool, path, |c| c.check_path(tool, path)).await
 }
 
-/// Permission check for the root directory of a search tool (`grep`,
-/// `find_files`). Searching a tree reads it, so the root is checked as a
-/// `read` of that path: `read` deny rules, session allowlist entries and the
-/// outside-the-project Ask all apply, exactly as for the read tool.
-pub async fn check_search_root(
-    permission: &Option<PermCheck>,
-    ask_tx: &Option<AskSender>,
-    path: &str,
-) -> Result<Option<String>, ToolError> {
-    resolve_path_check(permission, ask_tx, "read", path, |c| {
-        c.check_search_root(path)
-    })
-    .await
-}
-
-/// Snapshot of the `read` deny rules, used by `grep`/`find_files` to skip
-/// individual files a deny rule covers (e.g. `**/*.key`) while walking an
-/// otherwise permitted search root. `None` when there is nothing to filter.
-pub fn read_deny_filter(
-    permission: &Option<PermCheck>,
-) -> Option<crate::permission::checker::PathDenyFilter> {
-    permission
-        .as_ref()?
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .path_deny_filter("read")
-}
-
 async fn resolve_path_check(
     permission: &Option<PermCheck>,
     ask_tx: &Option<AskSender>,

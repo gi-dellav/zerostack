@@ -3,8 +3,7 @@ use regex::Regex;
 use rig::tool::Tool;
 
 use crate::agent::tools::{
-    AskSender, FindFilesArgs, PermCheck, ToolError, check_perm, check_search_root, is_skip_dir,
-    read_deny_filter,
+    AskSender, FindFilesArgs, PermCheck, ToolError, check_perm, check_perm_path, is_skip_dir,
 };
 
 pub struct FindFilesTool {
@@ -67,9 +66,9 @@ impl Tool for FindFilesTool {
         let search_path = crate::fs::expand_tilde(args.path.as_deref().unwrap_or("."));
         // The search root is a read of that directory tree: apply the read
         // tool's path rules (deny rules, outside-the-project Ask).
-        let path_coaching = check_search_root(&self.permission, &self.ask_tx, &search_path).await?;
+        let path_coaching =
+            check_perm_path(&self.permission, &self.ask_tx, "read", &search_path).await?;
         let coaching = coaching.or(path_coaching);
-        let deny_filter = read_deny_filter(&self.permission);
 
         let re = Regex::new(&args.pattern)
             .map_err(|e| ToolError::Msg(format!("Invalid regex: {}", e)))?;
@@ -94,7 +93,6 @@ impl Tool for FindFilesTool {
         for entry in walker
             .flatten()
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .filter(|e| deny_filter.as_ref().is_none_or(|f| !f.is_denied(e.path())))
         {
             let fname = entry.file_name().to_string_lossy();
             if re.is_match(&fname) {

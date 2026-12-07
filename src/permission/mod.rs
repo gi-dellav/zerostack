@@ -147,13 +147,11 @@ pub fn default_deny_regex_rules() -> Vec<(/* tool */ &'static str, /* regex */ &
 }
 
 pub fn default_bash_rules() -> Vec<(&'static str, Action)> {
-    let mut rules = vec![
+    vec![
         ("ls **", Action::Allow),
         ("cd **", Action::Allow),
         ("pwd", Action::Allow),
         ("echo **", Action::Allow),
-        ("echo", Action::Allow),
-        ("printf **", Action::Allow),
         ("which **", Action::Allow),
         ("type **", Action::Allow),
         ("cat **", Action::Allow),
@@ -209,6 +207,7 @@ pub fn default_bash_rules() -> Vec<(&'static str, Action)> {
         ("cargo install **", Action::Allow),
         ("mkdir **", Action::Allow),
         ("touch **", Action::Allow),
+        ("cp **", Action::Allow),
         ("npm run **", Action::Allow),
         ("pixi run **", Action::Allow),
         ("pip list", Action::Allow),
@@ -255,100 +254,5 @@ pub fn default_bash_rules() -> Vec<(&'static str, Action)> {
         ("vim **", Action::Deny),
         ("vi **", Action::Deny),
         ("nano **", Action::Deny),
-    ];
-    rules.extend(
-        default_bash_ask_rules()
-            .into_iter()
-            .map(|p| (p, Action::Ask)),
-    );
-    rules
-}
-
-/// Invocations of default-allowed commands that can run arbitrary code or
-/// write arbitrary files. (`cp` is simply not default-allowed any more: like
-/// `mv`, it then follows the mode's default for unmatched commands.) Rules are evaluated in order and the last match
-/// wins (deny rules excepted, which always win), so these are appended after
-/// the allows above and take precedence over them. Being `ask` rather than
-/// `deny`, they prompt in standard/guarded/restrictive mode and stay
-/// prompts in yolo mode, like any explicit ask rule.
-pub fn default_bash_ask_rules() -> Vec<&'static str> {
-    vec![
-        // find: actions that execute commands, delete, or write files.
-        "find **-exec**",
-        "find **-ok**",
-        "find **-delete**",
-        "find **-fprint**",
-        "find **-fls**",
-        // rg --pre runs a preprocessor command on every searched file.
-        "rg **--pre**",
-        // fd -x/-X/--exec/--exec-batch run a command per match.
-        "fd -x**",
-        "fd ** -x**",
-        "fd -X**",
-        "fd ** -X**",
-        "fd **--exec**",
-        // fdfind -x/-X/--exec/--exec-batch run a command per match.
-        "fdfind -x**",
-        "fdfind ** -x**",
-        "fdfind -X**",
-        "fdfind ** -X**",
-        "fdfind **--exec**",
-        // sort -o/--output writes a file.
-        "sort -o**",
-        "sort ** -o**",
-        "sort **--output**",
-        // git diff/log/show: --output writes a file, --ext-diff runs a command.
-        "git diff **--output**",
-        "git log **--output**",
-        "git show **--output**",
-        "git diff **--ext-diff**",
-        "git log **--ext-diff**",
-        "git show **--ext-diff**",
-        // git branch: delete, rename, copy, force, retarget, or open an editor.
-        "git branch -d**",
-        "git branch ** -d**",
-        "git branch -D**",
-        "git branch ** -D**",
-        "git branch -m**",
-        "git branch ** -m**",
-        "git branch -M**",
-        "git branch ** -M**",
-        "git branch -c**",
-        "git branch ** -c**",
-        "git branch -C**",
-        "git branch ** -C**",
-        "git branch -f**",
-        "git branch ** -f**",
-        "git branch -u**",
-        "git branch ** -u**",
-        "git branch **--delete**",
-        "git branch **--move**",
-        "git branch **--copy**",
-        "git branch **--force**",
-        "git branch **--edit-description**",
-        "git branch **--set-upstream-to**",
-        "git branch **--unset-upstream**",
-        // git tag: delete or overwrite tags.
-        "git tag -d**",
-        "git tag ** -d**",
-        "git tag -f**",
-        "git tag ** -f**",
-        "git tag **--delete**",
-        "git tag **--force**",
-        // git remote: anything that changes remotes or fetches.
-        "git remote add**",
-        "git remote set-url**",
-        "git remote remove**",
-        "git remote rm**",
-        "git remote rename**",
-        "git remote set-head**",
-        "git remote set-branches**",
-        "git remote prune**",
-        "git remote update**",
-        // git ls-remote --upload-pack runs an arbitrary command.
-        "git ls-remote **--upload-pack**",
-        // git reflog delete/expire destroy recovery history.
-        "git reflog delete**",
-        "git reflog expire**",
     ]
 }

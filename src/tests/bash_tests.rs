@@ -571,13 +571,6 @@ fn deny_rules_see_through_wrappers() {
 }
 
 #[test]
-fn ask_rules_see_through_wrappers() {
-    let mut c = checker(SecurityMode::Standard);
-    assert_eq!(verdict(&mut c, "env find . -delete"), CheckResult::Ask);
-    assert_eq!(verdict(&mut c, "nice git branch -D x"), CheckResult::Ask);
-}
-
-#[test]
 fn sudo_prompts_even_in_yolo_and_when_the_command_is_allowed() {
     for mode in [
         SecurityMode::Standard,
@@ -632,20 +625,6 @@ fn standard_mode_asks_for_redirection_outside_project() {
 }
 
 #[test]
-fn standard_mode_allows_scratch_writes_in_temp_dir() {
-    let mut c = checker(SecurityMode::Standard);
-    let tmp = std::env::temp_dir();
-    let path = tmp.join("zerostack-bash-scratch.txt");
-    for cmd in [
-        format!("echo x &> {}", path.display()),
-        format!("cat > {} <<'EOF'\nhello\nEOF", path.display()),
-        format!("printf '%s\\n' a b >> {}", path.display()),
-    ] {
-        assert_eq!(verdict(&mut c, &cmd), CheckResult::Allowed, "{cmd}");
-    }
-}
-
-#[test]
 fn standard_mode_trusts_environment_assignments() {
     let mut c = checker(SecurityMode::Standard);
     for cmd in [
@@ -675,7 +654,6 @@ fn guarded_and_read_only_stay_strict_for_redirection_and_env() {
     let mut g = checker(SecurityMode::Guarded);
     assert_eq!(verdict(&mut g, "echo x > out.txt"), CheckResult::Ask);
     assert_eq!(verdict(&mut g, "PATH=/tmp/evil ls"), CheckResult::Ask);
-    assert_eq!(verdict(&mut g, "echo"), CheckResult::Allowed);
     let mut r = checker(SecurityMode::ReadOnly);
     assert!(matches!(
         verdict(&mut r, "echo x > out.txt"),
