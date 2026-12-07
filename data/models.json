@@ -92,20 +92,6 @@
       "output_price": 20
     },
     {
-      "id": "claude-sonnet-4-5",
-      "name": "Claude Sonnet 4.5 (latest)",
-      "context": 200000,
-      "input_price": 3,
-      "output_price": 15
-    },
-    {
-      "id": "claude-sonnet-4-5-20250929",
-      "name": "Claude Sonnet 4.5",
-      "context": 200000,
-      "input_price": 3,
-      "output_price": 15
-    },
-    {
       "id": "claude-sonnet-4-6",
       "name": "Claude Sonnet 4.6",
       "context": 1000000,
@@ -272,8 +258,8 @@
       "id": "gpt-5.6",
       "name": "GPT-5.6",
       "context": 1050000,
-      "input_price": 4,
-      "output_price": 20
+      "input_price": 5,
+      "output_price": 30
     },
     {
       "id": "gpt-5.6-luna",
@@ -286,8 +272,8 @@
       "id": "gpt-5.6-sol",
       "name": "GPT-5.6 Sol",
       "context": 1050000,
-      "input_price": 4,
-      "output_price": 20
+      "input_price": 5,
+      "output_price": 30
     },
     {
       "id": "gpt-5.6-terra",
@@ -377,8 +363,8 @@
       "id": "gpt-daybreak-blue-latest",
       "name": "Daybreak Blue",
       "context": 1050000,
-      "input_price": 4,
-      "output_price": 20
+      "input_price": 5,
+      "output_price": 30
     },
     {
       "id": "gpt-daybreak-red-latest",
@@ -442,8 +428,8 @@
       "id": "gemini-2.5-pro",
       "name": "Gemini 2.5 Pro",
       "context": 1048576,
-      "input_price": 1.25,
-      "output_price": 10
+      "input_price": 0.75,
+      "output_price": 3.75
     },
     {
       "id": "gemini-3-flash-preview",
@@ -547,15 +533,15 @@
       "id": "gemini-4-argon",
       "name": "Gemini 4 Argon",
       "context": 1048576,
-      "input_price": 2,
-      "output_price": 10
+      "input_price": 4,
+      "output_price": 20
     },
     {
       "id": "gemini-4-carbon",
       "name": "Gemini 4 Carbon",
       "context": 1048576,
-      "input_price": 2,
-      "output_price": 10
+      "input_price": 4,
+      "output_price": 20
     },
     {
       "id": "gemini-4-hydrogen",
@@ -724,7 +710,7 @@
     },
     {
       "id": "deepseek/deepseek-v3.1-terminus",
-      "name": "DeepSeek V3.1 Terminus",
+      "name": "DeepSeek-V3.1-Terminus",
       "context": 163840
     },
     {
@@ -734,7 +720,7 @@
     },
     {
       "id": "deepseek/deepseek-v3.2-exp",
-      "name": "DeepSeek V3.2 Exp",
+      "name": "DeepSeek-V3.2-Exp",
       "context": 163840
     },
     {
@@ -773,8 +759,8 @@
       "context": 1048576
     },
     {
-      "id": "google/gemini-2.5-flash",
-      "name": "Gemini 2.5 Flash",
+      "id": "deepseek/deepseek-v4.1-flash-1017:tee",
+      "name": "DeepSeek V4.1 Flash 1017 (TEE)",
       "context": 1048576
     },
     {
@@ -785,11 +771,6 @@
     {
       "id": "google/gemini-2.5-flash-lite",
       "name": "Gemini 2.5 Flash-Lite",
-      "context": 1048576
-    },
-    {
-      "id": "google/gemini-2.5-pro",
-      "name": "Gemini 2.5 Pro",
       "context": 1048576
     },
     {
@@ -998,11 +979,6 @@
       "context": 256000
     },
     {
-      "id": "mistralai/devstral-2512",
-      "name": "Devstral 2",
-      "context": 262144
-    },
-    {
       "id": "mistralai/ministral-14b-2512",
       "name": "Ministral 3 14B 2512",
       "context": 262144
@@ -1016,16 +992,6 @@
       "id": "mistralai/ministral-8b-2512",
       "name": "Ministral 3 8B 2512",
       "context": 262144
-    },
-    {
-      "id": "mistralai/mistral-large",
-      "name": "Mistral Large",
-      "context": 128000
-    },
-    {
-      "id": "mistralai/mistral-large-2407",
-      "name": "Mistral Large 2407",
-      "context": 131072
     },
     {
       "id": "mistralai/mistral-large-2512",
@@ -1048,11 +1014,6 @@
       "context": 131072
     },
     {
-      "id": "mistralai/mistral-saba",
-      "name": "Saba",
-      "context": 32768
-    },
-    {
       "id": "mistralai/mistral-small-24b-instruct-2501",
       "name": "Mistral Small 3",
       "context": 32768
@@ -1073,11 +1034,6 @@
       "context": 256000
     },
     {
-      "id": "mistralai/mixtral-8x22b-instruct",
-      "name": "Mixtral 8x22B Instruct",
-      "context": 65536
-    },
-    {
       "id": "mistralai/pixtral-large-2502",
       "name": "Pixtral Large (25.02)",
       "context": 128000
@@ -1086,11 +1042,6 @@
       "id": "mistralai/voxtral-small-24b-2507",
       "name": "Voxtral Small 24B 2507",
       "context": 32768
-    },
-    {
-      "id": "moonshotai/kimi-k2-0905",
-      "name": "Kimi K2 Instruct 0905",
-      "context": 262144
     },
     {
       "id": "moonshotai/kimi-k2.5",
@@ -1116,21 +1067,6 @@
       "id": "moonshotai/kimi-k3.1-pro",
       "name": "Kimi K3.1 Pro",
       "context": 1048576
-    },
-    {
-      "id": "openai/gpt-3.5-turbo-0613",
-      "name": "GPT-3.5 Turbo (older v0613)",
-      "context": 4095
-    },
-    {
-      "id": "openai/gpt-3.5-turbo-16k",
-      "name": "GPT-3.5 Turbo 16k",
-      "context": 16385
-    },
-    {
-      "id": "openai/gpt-4",
-      "name": "GPT-4",
-      "context": 8191
     },
     {
       "id": "openai/gpt-4.1",
@@ -1185,11 +1121,6 @@
     {
       "id": "openai/gpt-5-image",
       "name": "GPT-5 Image",
-      "context": 400000
-    },
-    {
-      "id": "openai/gpt-5-image-mini",
-      "name": "GPT-5 Image Mini",
       "context": 400000
     },
     {
@@ -1603,6 +1534,11 @@
       "context": 1000000
     },
     {
+      "id": "qwen/qwen4-35b-a3b",
+      "name": "Qwen4 35B-A3B",
+      "context": 1048576
+    },
+    {
       "id": "qwen/qwen4-max",
       "name": "Qwen4 Max",
       "context": 1000000
@@ -1665,7 +1601,7 @@
     {
       "id": "z-ai/glm-4.7",
       "name": "GLM-4.7",
-      "context": 204800
+      "context": 202752
     },
     {
       "id": "z-ai/glm-4.7-flash",
@@ -1703,8 +1639,13 @@
       "context": 1048576
     },
     {
+      "id": "z-ai/glm-5.3-flash:tee",
+      "name": "GLM 5.3 Flash (TEE)",
+      "context": 1048576
+    },
+    {
       "id": "z-ai/glm-5.3-flashx",
-      "name": "GLM 5.3 FlashX",
+      "name": "GLM-5.3-FlashX",
       "context": 1048576
     },
     {
@@ -1718,6 +1659,11 @@
       "context": 1000000
     },
     {
+      "id": "z-ai/glm-5.4",
+      "name": "GLM-5.4",
+      "context": 1048576
+    },
+    {
       "id": "z-ai/glm-5v-turbo",
       "name": "GLM-5V-Turbo",
       "context": 202752
@@ -1725,8 +1671,8 @@
   ],
   "opencode-go": [
     {
-      "id": "beam-free",
-      "name": "Beam Free",
+      "id": "beam-contributor",
+      "name": "Beam Contributor",
       "context": 1048576,
       "input_price": 0,
       "output_price": 0
@@ -1767,6 +1713,13 @@
       "output_price": 0.5
     },
     {
+      "id": "glm-5.4",
+      "name": "GLM-5.4",
+      "context": 1000000,
+      "input_price": 1.4,
+      "output_price": 4.4
+    },
+    {
       "id": "gpt-5.6-luna",
       "name": "GPT-5.6 Luna",
       "context": 1050000,
@@ -1788,13 +1741,6 @@
       "output_price": 6
     },
     {
-      "id": "hy3",
-      "name": "Hy3",
-      "context": 256000,
-      "input_price": 0.14,
-      "output_price": 0.58
-    },
-    {
       "id": "hy4",
       "name": "Hy4",
       "context": 1048576,
@@ -1809,25 +1755,11 @@
       "output_price": 0.281
     },
     {
-      "id": "hy4-preview",
-      "name": "Hy4 preview",
-      "context": 1048576,
-      "input_price": 0.834,
-      "output_price": 2.501
-    },
-    {
       "id": "iceman-contributor-free",
       "name": "Iceman Contributor Free",
       "context": 262144,
       "input_price": 0,
       "output_price": 0
-    },
-    {
-      "id": "kimi-k2.7-code",
-      "name": "Kimi K2.7 Code",
-      "context": 262144,
-      "input_price": 0.95,
-      "output_price": 4
     },
     {
       "id": "kimi-k3",
@@ -1879,6 +1811,13 @@
       "output_price": 0.6
     },
     {
+      "id": "minimax-m4",
+      "name": "MiniMax M4",
+      "context": 1000000,
+      "input_price": 0.8,
+      "output_price": 3.1
+    },
+    {
       "id": "muse-spark-1.2-contributor",
       "name": "Muse Spark 1.2 Contributor",
       "context": 1048576,
@@ -1926,16 +1865,16 @@
       "context": 1000000,
       "input_price": 1,
       "output_price": 2.7
+    },
+    {
+      "id": "subq-savant-1.4-free",
+      "name": "SubQ Savant 1.4 Free",
+      "context": 4194304,
+      "input_price": 0,
+      "output_price": 0
     }
   ],
   "opencode-zen": [
-    {
-      "id": "beam-free",
-      "name": "Beam Free",
-      "context": 1048576,
-      "input_price": 0,
-      "output_price": 0
-    },
     {
       "id": "big-pickle",
       "name": "Big Pickle",
@@ -2068,6 +2007,13 @@
       "context": 200000,
       "input_price": 0,
       "output_price": 0
+    },
+    {
+      "id": "deepseek-v4.1-flash-ultra-fast",
+      "name": "DeepSeek V4.1 Flash Ultra Fast",
+      "context": 1000000,
+      "input_price": 1.2,
+      "output_price": 4.8
     },
     {
       "id": "flint-40b-free",
@@ -2315,13 +2261,6 @@
       "output_price": 0
     },
     {
-      "id": "kimi-k2.7-code",
-      "name": "Kimi K2.7 Code",
-      "context": 262144,
-      "input_price": 0.95,
-      "output_price": 4
-    },
-    {
       "id": "kimi-k3",
       "name": "Kimi K3",
       "context": 1048576,
@@ -2448,8 +2387,22 @@
       "output_price": 0
     },
     {
+      "id": "subq-savant-1.4-free",
+      "name": "SubQ Savant 1.4 Free",
+      "context": 4194304,
+      "input_price": 0,
+      "output_price": 0
+    },
+    {
       "id": "tidepool-alpha-free",
       "name": "Tidepool Alpha Free",
+      "context": 1048576,
+      "input_price": 0,
+      "output_price": 0
+    },
+    {
+      "id": "tinsel-alpha-free",
+      "name": "Tinsel Alpha Free",
       "context": 1048576,
       "input_price": 0,
       "output_price": 0
