@@ -1148,6 +1148,31 @@ fn standard_temp_dir_write_deny_rule_still_wins() {
 }
 
 #[test]
+fn deny_rule_with_doubled_separator_still_denies() {
+    // macOS `$TMPDIR` ends with a slash, so `{tmp}/secret/**` can contain `//`.
+    let tmp = std::env::temp_dir().to_string_lossy().to_string();
+    let rule = format!("{tmp}//secret/**");
+    let config = PermissionConfig {
+        external_directory: Some([(rule, Action::Deny)].into()),
+        ..PermissionConfig::default()
+    };
+    let configs = configs_from(config);
+    let mut checker = PermissionChecker::new(
+        &configs,
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    let path = std::env::temp_dir().join("secret/key.txt");
+    let result = checker.check_path("write", &path.to_string_lossy());
+    assert!(
+        matches!(result, CheckResult::Denied(_)),
+        "expected Denied for doubled-separator deny rule, got {:?}",
+        result
+    );
+}
+
+#[test]
 fn standard_read_of_temp_dir_still_asks() {
     let mut checker = make_checker(SecurityMode::Standard);
     let path = std::env::temp_dir().join("zerostack-perm-scratch.txt");

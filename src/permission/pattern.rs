@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
@@ -48,11 +49,40 @@ impl Pattern {
                 }
             }
         });
-        regex.is_match(input)
+        // Paths and globs may contain doubled separators (e.g. macOS `$TMPDIR`
+        // ends in a slash, so `{tmp}/secret/**` yields `.../T//secret/**`).
+        // Collapse them so equivalent paths always match.
+        let input = if self.is_regex {
+            Cow::Borrowed(input)
+        } else {
+            collapse_slashes(input)
+        };
+        regex.is_match(&input)
     }
 }
 
+fn collapse_slashes(s: &str) -> Cow<'_, str> {
+    if !s.contains("//") {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for c in s.chars() {
+        if c == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        out.push(c);
+    }
+    Cow::Owned(out)
+}
+
 fn glob_to_regex(pattern: &str) -> String {
+    let pattern = collapse_slashes(pattern);
     let mut re = String::with_capacity(pattern.len() * 2);
     re.push('^');
     let mut chars = pattern.chars().peekable();

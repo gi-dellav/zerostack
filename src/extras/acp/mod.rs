@@ -1998,7 +1998,7 @@ mod tests {
     #[test]
     fn prompt_text_skips_non_text_blocks() {
         let image = ContentBlock::Image(ImageContent::new("AAAA", "image/png"));
-        assert_eq!(prompt_text(&[image.clone()]), None);
+        assert_eq!(prompt_text(std::slice::from_ref(&image)), None);
         assert_eq!(
             prompt_text(&[image, text("describe")]).as_deref(),
             Some("describe")
