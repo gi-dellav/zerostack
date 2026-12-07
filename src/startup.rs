@@ -253,16 +253,28 @@ impl Startup {
 
         #[cfg(feature = "hooks")]
         let mut session_resumed = false;
+        // Set whenever `session` is replaced by a stored one (`-c`/`--session`).
+        let mut resumed = false;
+        let fresh_session = session.clone();
 
-        if cli.continue_session
-            && cli.session.is_none()
-            && let Ok(sessions) = session::storage::find_recent_sessions(1)
-            && let Some(s) = sessions.into_iter().next()
-        {
-            session = s;
+        if cli.continue_session && cli.session.is_none() {
+            match session::storage::find_recent_sessions(1) {
+                Ok(sessions) => match sessions.into_iter().next() {
+                    Some(s) => {
+                        session = s;
+                        resumed = true;
+                    }
+                    None => {
+                        eprintln!("warning: --continue: no saved session found, starting a new one")
+                    }
+                },
+                Err(e) => eprintln!(
+                    "warning: --continue: could not list saved sessions ({e}), starting a new one"
+                ),
+            }
             #[cfg(feature = "hooks")]
             {
-                session_resumed = true;
+                session_resumed = resumed;
             }
         }
 
@@ -272,6 +284,7 @@ impl Startup {
                 // try exact name match as fallback
                 if let Some(s) = session::storage::find_session_by_name(session_id)? {
                     session = s;
+                    resumed = true;
                     #[cfg(feature = "hooks")]
                     {
                         session_resumed = true;
@@ -281,6 +294,7 @@ impl Startup {
                 }
             } else if sessions.len() == 1 {
                 session = sessions.into_iter().next().unwrap();
+                resumed = true;
                 #[cfg(feature = "hooks")]
                 {
                     session_resumed = true;
@@ -304,7 +318,7 @@ impl Startup {
                     };
                     eprintln!(
                         "  {}  {}  {}msgs  {}  {}{}",
-                        &s.id[..8],
+                        session::short_id(&s.id),
                         time,
                         s.messages.len(),
                         s.model,
@@ -314,6 +328,17 @@ impl Startup {
                 }
                 anyhow::bail!("be more specific with the session ID prefix");
             }
+        }
+
+        // A resumed session keeps its own provider/model unless the user
+        // passed --provider/--model/--quick-model explicitly; either way the
+        // client below is built for the provider the session will report.
+        let cli_explicit_model =
+            cli.provider.is_some() || cli.model.is_some() || cli.quick_model.is_some();
+        if resumed {
+            let (p, m) = session.reconcile_resume(&fresh_session, cli_explicit_model);
+            provider = p;
+            model = m;
         }
 
         // A resumed session persisted its context_window when first saved, which can
@@ -336,7 +361,20 @@ impl Startup {
             cli.api_key.as_deref(),
             &cfg.custom_providers_map(),
             cfg.api_keys.as_ref(),
-        )?;
+        )
+        .map_err(|e| {
+            if resumed && !cli_explicit_model {
+                anyhow::anyhow!(
+                    "cannot resume session {}: it uses provider '{}' (model '{}'), which is not configured: {e}\n\
+                     Configure that provider, or pass --provider/--model to resume with a different one.",
+                    session::short_id(&session.id),
+                    provider,
+                    model,
+                )
+            } else {
+                e
+            }
+        })?;
 
         Ok(Self {
             cli,
@@ -362,9 +400,10 @@ impl Startup {
         })
     }
 
-    /// Phase 2: subagents, OpenRouter pricing, sandbox, tools config,
-    /// permission checker, advisor.
-    pub(crate) async fn init_features(&mut self) -> anyhow::Result<()> {
+    /// The part of phase 2 that headless servers (ACP) need too: subagent
+    /// config (the `task` tool fails without it) and the edit-system and
+    /// read-dedup tool settings. Nothing here touches the terminal.
+    pub(crate) fn init_headless_features(&mut self) {
         #[cfg(feature = "subagents")]
         {
             let task_max_turns = self.cfg.task_max_turns.unwrap_or(20);
@@ -424,6 +463,16 @@ impl Startup {
                 self.context.architecture.clone(),
             );
         }
+
+        let edit_system = self.cli.resolve_edit_system(&self.cfg);
+        tools::set_edit_system(edit_system);
+        tools::set_deny_repeated_reads(self.cfg.resolve_deny_repeated_reads());
+    }
+
+    /// Phase 2: headless features (above), OpenRouter pricing, sandbox,
+    /// status signals, permission checker, advisor.
+    pub(crate) async fn init_features(&mut self) -> anyhow::Result<()> {
+        self.init_headless_features();
 
         // Fetch pricing and context window live at startup so cost tracking
         // and the context meter work from the first turn. Applies to the
@@ -501,10 +550,6 @@ impl Startup {
                 );
             }
         }
-        let edit_system = self.cli.resolve_edit_system(&self.cfg);
-        tools::set_edit_system(edit_system);
-        tools::set_deny_repeated_reads(self.cfg.resolve_deny_repeated_reads());
-
         #[cfg(feature = "status-signals")]
         {
             self.status_signals = self.cli.status_socket.clone().map(StatusSignals::new);
@@ -652,6 +697,10 @@ impl Startup {
             let prompted =
                 self.cfg.enable_context7_mcp.is_none() || self.cfg.enable_grepapp_mcp.is_none();
             if prompted {
+                // `self.cfg` already carries `.zerostack/config.toml` and
+                // `--mcp` servers; snapshot it so only the answers below are
+                // written to the global config file.
+                let before = self.cfg.clone();
                 if self.cfg.enable_context7_mcp.is_none() {
                     let enable = prompt_yn_async(
                         "Enable Context7 MCP (documentation and code context lookup)? [y/N] ",
@@ -673,7 +722,7 @@ impl Startup {
                     }
                 }
                 config::inject_mcp_defaults(&mut self.cfg);
-                if let Err(e) = config::save_config(&self.cfg) {
+                if let Err(e) = config::save_config_changes(&before, &self.cfg) {
                     tracing::warn!("Failed to save config with MCP choices: {e}");
                 }
             }

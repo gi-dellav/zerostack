@@ -383,3 +383,32 @@ fn scroll_and_selection_queries_reuse_prewrapped_rows() {
     let _ = feed.lines(80);
     assert_eq!(feed.layout_computes(), 4);
 }
+
+/// Streaming text appended by index stays in the response block even when
+/// other blocks were pushed after it mid-stream.
+#[test]
+fn append_to_targets_block_by_index_despite_interleaved_blocks() {
+    let mut feed = Feed::new();
+    feed.push_line(BlockStyle::Plain, "> prompt");
+    feed.push_streaming_block(BlockStyle::Agent);
+    let idx = feed.block_count() - 1;
+    assert!(feed.append_to(idx, "hello "));
+    feed.push_line(BlockStyle::Plain, "queued: next");
+    assert!(feed.append_to(idx, "world"));
+    assert_eq!(feed.block_text(idx), Some("hello world"));
+    assert_eq!(feed.block_text(idx + 1), Some("queued: next"));
+    assert!(feed.finalize_block(idx));
+    // Finalized: no longer accepts streamed text.
+    assert!(!feed.append_to(idx, "late"));
+    assert_eq!(feed.block_text(idx), Some("hello world"));
+}
+
+#[test]
+fn append_to_rejects_out_of_range_and_non_streaming_blocks() {
+    let mut feed = Feed::new();
+    assert!(!feed.append_to(0, "x"));
+    assert!(!feed.finalize_block(0));
+    feed.push_line(BlockStyle::Plain, "static");
+    assert!(!feed.append_to(0, "x"));
+    assert_eq!(feed.block_text(0), Some("static"));
+}

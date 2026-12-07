@@ -19,7 +19,7 @@ fn format_session_line(s: &crate::session::Session) -> String {
     };
     format!(
         "  {}  {}  {}msgs  {}  {}{}",
-        &s.id[..8],
+        crate::session::short_id(&s.id),
         time,
         s.messages.len(),
         s.model,
@@ -53,7 +53,7 @@ pub async fn handle(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()
 async fn handle_export(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
     let default_name = format!(
         "zerostack-session-{}.html",
-        &ctx.session.id[..8.min(ctx.session.id.len())]
+        crate::session::short_id(&ctx.session.id)
     );
     let path = parts
         .get(1)
@@ -123,9 +123,9 @@ async fn handle_import(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result
         session
     };
 
-    if session.name.is_empty() {
-        session.name = CompactString::new("imported");
-    }
+    // Never trust identity or approvals from an imported file: fresh id (no
+    // overwrite of an existing session), empty permission allowlist.
+    session.prepare_import();
     let msg_count = session.messages.len();
     if let Err(e) = crate::session::storage::save_session(&session) {
         write_error(ctx.renderer, format!("failed to save session: {}", e));
@@ -144,7 +144,7 @@ async fn handle_import(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result
 async fn handle_share(ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
     let filename = format!(
         "zerostack-session-{}.html",
-        &ctx.session.id[..8.min(ctx.session.id.len())]
+        crate::session::short_id(&ctx.session.id)
     );
     let html = crate::extras::export::session_to_html(ctx.session);
     let description = if ctx.session.name.is_empty() {
@@ -216,7 +216,11 @@ async fn handle_sessions(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resu
                 } else {
                     write_ok(
                         ctx.renderer,
-                        format!("deleted session {} {}", &id[..8], preview),
+                        format!(
+                            "deleted session {} {}",
+                            crate::session::short_id(&id),
+                            preview
+                        ),
                     );
                 }
             }

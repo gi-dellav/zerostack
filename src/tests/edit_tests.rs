@@ -594,3 +594,323 @@ async fn test_hash_multi_edit_atomic() {
     assert_eq!(content, "AAA\nbbb\nccc\nDDD\n");
     assert!(result.contains("Applied 2 edit(s)"));
 }
+
+// ── Regression tests: encoding, line endings, ranges, uniqueness ─────────
+
+async fn sim_edit(path: &str, block: &str) -> Result<String, String> {
+    edit::EditTool::new(None, None)
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            EditArgs {
+                path: path.into(),
+                block: Some(block.into()),
+                file_crc: None,
+                edits: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn hash_edit(path: &str, file_crc: String, ops: Vec<EditOp>) -> Result<String, String> {
+    edit::EditTool::new(None, None)
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            EditArgs {
+                path: path.into(),
+                block: None,
+                file_crc: Some(file_crc),
+                edits: Some(ops),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn sr(search: &str, replace: &str) -> String {
+    format!("<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE\n")
+}
+
+fn op_line(line: String, text: &str) -> EditOp {
+    EditOp {
+        line: Some(line),
+        lines: None,
+        text: text.into(),
+    }
+}
+
+fn op_lines(lines: String, text: &str) -> EditOp {
+    EditOp {
+        line: None,
+        lines: Some(lines),
+        text: text.into(),
+    }
+}
+
+fn crc_of(raw: &str) -> String {
+    crc32_hex(raw.replace("\r\n", "\n").as_bytes())
+}
+
+#[tokio::test]
+async fn test_edit_refuses_non_utf8_file() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("non_utf8.txt");
+    let original: &[u8] = b"hello\n\xff\xfe latin1 \xe9\nworld\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let err = sim_edit(tmp.path(), &sr("hello", "bye")).await.unwrap_err();
+    assert!(err.contains("not valid UTF-8"), "{err}");
+    assert_eq!(std::fs::read(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_preserves_mixed_line_endings() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("mixed_endings.txt");
+    std::fs::write(tmp.path(), "a\r\nb\nc\r\nd\n").unwrap();
+    sim_edit(tmp.path(), &sr("b", "B")).await.unwrap();
+    assert_eq!(std::fs::read(tmp.path()).unwrap(), b"a\r\nB\nc\r\nd\n");
+    // Lines inserted into a CRLF line take its ending; others are untouched.
+    sim_edit(tmp.path(), &sr("c", "x\ny")).await.unwrap();
+    assert_eq!(std::fs::read(tmp.path()).unwrap(), b"a\r\nB\nx\r\ny\r\nd\n");
+    // Lines inserted into an LF line keep LF.
+    sim_edit(tmp.path(), &sr("B", "p\nq")).await.unwrap();
+    assert_eq!(
+        std::fs::read(tmp.path()).unwrap(),
+        b"a\r\np\nq\nx\r\ny\r\nd\n"
+    );
+}
+
+#[tokio::test]
+async fn test_sim_crlf_file_stays_crlf_and_lf_file_stays_lf() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("crlf_only.txt");
+    std::fs::write(tmp.path(), "l1\r\nl2\r\nl3\r\n").unwrap();
+    sim_edit(tmp.path(), &sr("l1\nl2", "n1\nn2\nn3"))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(tmp.path()).unwrap(),
+        b"n1\r\nn2\r\nn3\r\nl3\r\n"
+    );
+    let tmp2 = TempFile::new("lf_only.txt");
+    std::fs::write(tmp2.path(), "l1\nl2\n").unwrap();
+    sim_edit(tmp2.path(), &sr("l1", "x\r\ny")).await.unwrap();
+    assert_eq!(std::fs::read(tmp2.path()).unwrap(), b"x\ny\nl2\n");
+}
+
+#[tokio::test]
+async fn test_hash_preserves_mixed_line_endings() {
+    let _edit_guard = serialize_edit_system(EditSystem::Hashedit);
+    let tmp = TempFile::new("hash_mixed.txt");
+    let original = "a\r\nb\nc\r\nd\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    hash_edit(
+        tmp.path(),
+        crc_of(original),
+        vec![
+            op_line(make_tagged_line(2, "b"), "B"),
+            op_line(make_tagged_line(3, "c"), "x\ny"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(tmp.path()).unwrap(), b"a\r\nB\nx\r\ny\r\nd\n");
+}
+
+#[tokio::test]
+async fn test_hash_reversed_lines_range_is_rejected() {
+    let _edit_guard = serialize_edit_system(EditSystem::Hashedit);
+    let tmp = TempFile::new("hash_reversed.txt");
+    let original = "l1\nl2\nl3\nl4\nl5\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let lines = format!(
+        "{}\n{}",
+        make_tagged_line(5, "l5"),
+        make_tagged_line(3, "l3")
+    );
+    let err = hash_edit(tmp.path(), crc_of(original), vec![op_lines(lines, "x")])
+        .await
+        .unwrap_err();
+    assert!(err.contains("file order"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_hash_line_zero_is_rejected() {
+    let _edit_guard = serialize_edit_system(EditSystem::Hashedit);
+    let tmp = TempFile::new("hash_line0.txt");
+    let original = "l1\nl2\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let err = hash_edit(
+        tmp.path(),
+        crc_of(original),
+        vec![op_line(make_tagged_line(0, "l1"), "x")],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("out of range"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_hash_overlapping_edits_are_rejected() {
+    let _edit_guard = serialize_edit_system(EditSystem::Hashedit);
+    let tmp = TempFile::new("hash_overlap.txt");
+    let original = "l1\nl2\nl3\nl4\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let range = format!(
+        "{}\n{}",
+        make_tagged_line(2, "l2"),
+        make_tagged_line(3, "l3")
+    );
+    let err = hash_edit(
+        tmp.path(),
+        crc_of(original),
+        vec![
+            op_lines(range, "X"),
+            op_line(make_tagged_line(3, "l3"), "Y"),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("overlap"), "{err}");
+    // The same line edited twice is an overlap too.
+    let err = hash_edit(
+        tmp.path(),
+        crc_of(original),
+        vec![
+            op_line(make_tagged_line(1, "l1"), "A"),
+            op_line(make_tagged_line(1, "l1"), "B"),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("overlap"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_hash_edits_out_of_order_apply_correctly() {
+    let _edit_guard = serialize_edit_system(EditSystem::Hashedit);
+    let tmp = TempFile::new("hash_order.txt");
+    let original = "l1\nl2\nl3\nl4\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    hash_edit(
+        tmp.path(),
+        crc_of(original),
+        vec![
+            op_line(make_tagged_line(4, "l4"), "D\nD2"),
+            op_line(make_tagged_line(1, "l1"), "A"),
+            op_line(make_tagged_line(3, "l3"), ""),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path()).unwrap(),
+        "A\nl2\n\nD\nD2\n"
+    );
+}
+
+#[tokio::test]
+async fn test_sim_overlapping_blocks_are_rejected() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("sim_overlap.txt");
+    let original = "aaa\nbbb\nccc\nddd\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = format!("{}{}", sr("bbb\nccc", "X"), sr("ccc\nddd", "Y"));
+    let err = sim_edit(tmp.path(), &block).await.unwrap_err();
+    assert!(err.contains("Block 1") && err.contains("Block 2"), "{err}");
+    assert!(err.contains("overlap"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_ambiguous_normalized_match_is_rejected() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("sim_norm_dup.txt");
+    let original = "start\n    x = 1  \nmiddle\n    x = 1\t\nend\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    // No exact match (tab-indented), but two whitespace-normalised matches.
+    let err = sim_edit(tmp.path(), &sr("\tx = 1", "x = 2"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("matched 2 times"), "{err}");
+    assert!(err.contains("whitespace normalization"), "{err}");
+    assert!(err.contains("Line 2") && err.contains("Line 4"), "{err}");
+    assert!(err.contains("Add more surrounding context"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+const FUZZY_BLOCK_1: &str =
+    "fn alpha() {\n    let value = compute(1);\n    println!(\"{}\", value);\n}\n";
+const FUZZY_BLOCK_2: &str =
+    "fn alpha() {\n    let value = compute(2);\n    println!(\"{}\", value);\n}\n";
+const FUZZY_SEARCH: &str =
+    "fn alpha() {\n    let value = compute(3);\n    println!(\"{}\", value);\n}";
+
+#[tokio::test]
+async fn test_sim_ambiguous_fuzzy_match_is_rejected() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("sim_fuzzy_dup.txt");
+    let original = format!("{FUZZY_BLOCK_1}// separator line\n{FUZZY_BLOCK_2}");
+    std::fs::write(tmp.path(), &original).unwrap();
+    let err = sim_edit(tmp.path(), &sr(FUZZY_SEARCH, "fn alpha() {}"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("matched 2 times"), "{err}");
+    assert!(err.contains("fuzzy"), "{err}");
+    assert!(err.contains("Line 1") && err.contains("Line 6"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_unique_fuzzy_match_still_applies() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("sim_fuzzy_unique.txt");
+    let original = format!("// header\n{FUZZY_BLOCK_1}// trailer\n");
+    std::fs::write(tmp.path(), &original).unwrap();
+    let result = sim_edit(tmp.path(), &sr(FUZZY_SEARCH, "fn alpha() {}"))
+        .await
+        .unwrap();
+    assert!(result.contains("fuzzy match"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path()).unwrap(),
+        "// header\nfn alpha() {}\n// trailer\n"
+    );
+}
+
+#[test]
+fn test_fuzzy_cost_estimate() {
+    // 3 lines of 10 chars, windows of 2 lines: each window is 21 chars
+    // (two lines + joining newline), two windows, search of 5 chars.
+    assert_eq!(edit::fuzzy_cost(5, &[10, 10, 10], 2), 5 * 21 * 2);
+    assert_eq!(edit::fuzzy_cost(5, &[10], 2), 0);
+    assert_eq!(edit::fuzzy_cost(5, &[1, 2, 3], 1), 5 * 6);
+}
+
+#[tokio::test]
+async fn test_sim_fuzzy_skipped_above_budget() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("sim_fuzzy_budget.txt");
+    // A long SEARCH block that would fuzzy-match (one char differs), in a
+    // file big enough that the fuzzy search exceeds the work budget.
+    let line = "let some_value = compute_something(argument_one, argument_two);";
+    let search_lines: Vec<String> = (0..40).map(|i| format!("{line} // {i}")).collect();
+    let mut file_lines: Vec<String> = (0..3000).map(|i| format!("{line} /* {i} */")).collect();
+    file_lines.extend(search_lines.iter().cloned());
+    let original = file_lines.join("\n") + "\n";
+    std::fs::write(tmp.path(), &original).unwrap();
+    let mut search = search_lines.join("\n");
+    search.replace_range(0..3, "LET");
+    let chars = search.chars().count();
+    let cost = edit::fuzzy_cost(
+        chars,
+        &original.lines().map(|l| l.len()).collect::<Vec<_>>(),
+        search_lines.len(),
+    );
+    assert!(cost > edit::FUZZY_MATCH_BUDGET, "test input too small");
+    let err = sim_edit(tmp.path(), &sr(&search, "x")).await.unwrap_err();
+    assert!(err.contains("search text not found"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}

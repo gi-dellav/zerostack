@@ -54,7 +54,11 @@ impl ProviderKind {
     }
 }
 
-/// Resolver for API keys with priority: CLI arg > env var > config file > custom provider name
+/// Resolver for API keys with priority: CLI arg > env var > config file.
+///
+/// For a built-in provider the env var is the provider's default (or
+/// `api_key_env`) and the config key is `api_keys[<slug>]`. For a custom
+/// provider only its own `api_key_env` and `api_keys[<custom name>]` are used.
 #[derive(Debug, Clone)]
 pub struct AuthResolver {
     pub provider_kind: ProviderKind,
@@ -114,28 +118,31 @@ impl AuthResolver {
             return Ok(key.clone());
         }
 
-        // Priority 2: Environment variable
-        let env_var = self
-            .api_key_env_override
-            .as_deref()
-            .unwrap_or_else(|| self.provider_kind.env_var());
+        // A custom provider is a separate endpoint: it must never be handed
+        // the built-in provider's key (e.g. a gateway with
+        // `provider_type = "openai"` receiving OPENAI_API_KEY). Its key comes
+        // only from its own `api_key_env` or `api_keys["<custom name>"]`.
+        let custom_name = self.custom_name();
 
-        if let Ok(key) = get_env(env_var)
+        // Priority 2: Environment variable
+        let env_var = match (self.api_key_env_override.as_deref(), custom_name) {
+            (Some(var), _) => Some(var),
+            (None, Some(_)) => None,
+            (None, None) => Some(self.provider_kind.env_var()),
+        };
+
+        if let Some(env_var) = env_var
+            && let Ok(key) = get_env(env_var)
             && !key.is_empty()
         {
             return Ok(key);
         }
 
-        // Priority 3: Config file (try provider slug first, then custom provider name)
+        // Priority 3: Config file, keyed by the custom provider name for a
+        // custom provider, by the provider slug otherwise.
         if let Some(ref keys) = self.config_api_keys {
-            let slug = self.provider_kind.slug();
-            if let Some(key) = keys.get(slug).filter(|k| !k.is_empty()) {
-                return Ok(key.clone());
-            }
-            // Fallback to custom provider name for custom providers
-            if let Some(ref custom_name) = self.custom_provider_name
-                && let Some(key) = keys.get(custom_name).filter(|k| !k.is_empty())
-            {
+            let lookup = custom_name.unwrap_or_else(|| self.provider_kind.slug());
+            if let Some(key) = keys.get(lookup).filter(|k| !k.is_empty()) {
                 return Ok(key.clone());
             }
         }
@@ -152,13 +159,33 @@ impl AuthResolver {
             return Ok("public".to_string());
         }
 
-        anyhow::bail!(
-            "No API key found. Set the {} environment variable, add it to config.api_keys under '{}' or '{}', pass --api-key, or run `zerostack --setup` to configure interactively.",
-            env_var,
-            self.provider_kind.slug(),
-            self.custom_provider_name
-                .as_deref()
-                .unwrap_or("provider_name")
-        )
+        // A custom provider with neither `api_key_env` nor
+        // `api_keys["<custom name>"]` is keyless (a local server or an open
+        // gateway): it gets an empty key rather than an error.
+        if custom_name.is_some() && self.api_key_env_override.is_none() {
+            return Ok(String::new());
+        }
+
+        match (custom_name, env_var) {
+            (Some(name), Some(var)) => anyhow::bail!(
+                "No API key found for custom provider '{name}'. Set the {var} environment variable (its api_key_env), add it to config.api_keys under '{name}', pass --api-key, or run `zerostack --setup` to configure interactively."
+            ),
+            (_, var) => anyhow::bail!(
+                "No API key found. Set the {} environment variable, add it to config.api_keys under '{}', pass --api-key, or run `zerostack --setup` to configure interactively.",
+                var.unwrap_or_else(|| self.provider_kind.env_var()),
+                self.provider_kind.slug(),
+            ),
+        }
+    }
+
+    /// The custom provider name when this resolver serves a custom provider.
+    /// Callers pass the provider name they resolved for every provider; a name
+    /// that is itself a built-in provider name (`openai`, `google`, ...) is the
+    /// built-in provider (or a custom entry overriding it under the same
+    /// name), so it keeps the built-in env var and slug.
+    fn custom_name(&self) -> Option<&str> {
+        self.custom_provider_name
+            .as_deref()
+            .filter(|n| ProviderKind::from_name(n).is_none())
     }
 }

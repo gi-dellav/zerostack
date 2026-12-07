@@ -695,3 +695,13 @@ In the original implementation, anchor state is kept in memory only and scoped t
 ### 15.4 Thread Safety
 
 If running in a multi-threaded context, the state store must be protected by a mutex or similar synchronization primitive. The `reconcile()` function reads and writes shared state.
+
+### 15.5 zerostack Edit Tool: Validation and Encoding
+
+zerostack's `edit` tool (both `hashedit` and `similarity` modes) applies these rules before it writes anything:
+
+- **UTF-8 only.** A file that is not valid UTF-8 is refused with a tool error, the same as the read tool. It is never decoded lossily and rewritten.
+- **Ranges are validated.** Line numbers start at 1. In a `lines` range, the tagged lines must be listed in file order. A reversed range such as `5|…` followed by `3|…` is rejected. Every resolved range must lie inside the file on UTF-8 character boundaries.
+- **No overlaps.** Edits are sorted by position. If two edits touch the same region, the whole call is rejected and the error names both edits and their lines. This covers two ops on the same line, a single-line op inside a `lines` range, and overlapping SEARCH/REPLACE blocks. Combine overlapping changes into one edit.
+- **Line endings are preserved per line.** Matching and CRCs use LF-normalised text, but the changes are applied to the original bytes. Lines outside the edited ranges keep their exact endings, so mixed LF/CRLF files stay mixed. Newlines in replacement text take the ending used by most of the replaced lines. If the replaced range has no newline, they take the ending of the line being replaced. Otherwise they take the file's dominant ending.
+- **Matching is unique** (`similarity` mode). When the exact search text, the whitespace-normalised text or a fuzzy (≥ 85 %) window appears more than once, the edit fails and lists each location. A fuzzy window counts as a second location when it does not overlap the best window and scores within 3 percentage points of it. Fuzzy matching runs on a blocking worker thread. It is skipped, and the normal not-found error is returned, when the estimated Levenshtein work (SEARCH chars × total window chars) exceeds 10⁸ cells.

@@ -154,6 +154,70 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_acp_mode_read_only_flag() {
+        let cli = Cli {
+            read_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_acp_mode(&cli, &Config::default()),
+            SecurityMode::ReadOnly
+        );
+    }
+
+    #[test]
+    fn test_resolve_acp_mode_guarded_flag() {
+        let cli = Cli {
+            guarded: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_acp_mode(&cli, &Config::default()),
+            SecurityMode::Guarded
+        );
+    }
+
+    #[test]
+    fn test_resolve_acp_mode_read_only_beats_config_default_mode() {
+        let cli = Cli {
+            read_only: true,
+            ..Default::default()
+        };
+        let cfg = Config {
+            default_permission_mode: Some("yolo".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_acp_mode(&cli, &cfg), SecurityMode::ReadOnly);
+    }
+
+    #[test]
+    fn test_resolve_acp_mode_read_only_beats_restrictive() {
+        // Same precedence as the TUI: read-only, then guarded, then restrictive.
+        let cli = Cli {
+            read_only: true,
+            guarded: true,
+            restrictive: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_acp_mode(&cli, &Config::default()),
+            SecurityMode::ReadOnly
+        );
+    }
+
+    #[test]
+    fn test_resolve_acp_mode_unknown_config_mode_is_standard() {
+        let cfg = Config {
+            default_permission_mode: Some("bogus".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_acp_mode(&Cli::default(), &cfg),
+            SecurityMode::Standard
+        );
+    }
+
+    #[test]
     fn test_format_mcp_tool_title() {
         use crate::extras::acp::format_mcp_tool_title;
         assert_eq!(

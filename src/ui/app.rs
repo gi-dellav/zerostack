@@ -73,6 +73,12 @@ pub(crate) struct App<'a> {
     prebuild_rx: Option<mpsc::Receiver<PrebuildPayload>>,
     _terminal_guard: Option<TerminalGuard>,
     last_git_refresh: Option<std::time::Instant>,
+    /// Repaint cadence (spinner, statusline, partially streamed lines) while
+    /// an agent run is active. Persistent, unlike a `sleep` created inside the
+    /// `select!`: a fresh 100ms sleep per iteration never fires while agent
+    /// events arrive faster than that, freezing the screen mid-stream. Only
+    /// polled while running, so it costs nothing when idle.
+    refresh_tick: tokio::time::Interval,
 }
 
 impl<'a> App<'a> {
@@ -468,6 +474,11 @@ impl<'a> App<'a> {
             prebuild_rx,
             _terminal_guard,
             last_git_refresh: Some(std::time::Instant::now()),
+            refresh_tick: {
+                let mut tick = tokio::time::interval(Duration::from_millis(100));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick
+            },
         })
     }
 
@@ -519,7 +530,7 @@ impl<'a> App<'a> {
                     self.handle_btw_event(bev)?;
                     self.refresh()?;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(100)), if self.run.is_running => {
+                _ = self.refresh_tick.tick(), if self.run.is_running => {
                     self.refresh()?;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
@@ -735,6 +746,18 @@ impl<'a> App<'a> {
                     key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
                 let is_ctrl_d =
                     key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
+                let input_empty = self.input.buffer.is_empty();
+                // With text in the input, Ctrl-D is the editor's delete-forward
+                // (falls through to `handle_key_event`), never quit/abort.
+                let is_ctrl_d = is_ctrl_d && input_empty;
+                if is_ctrl_c && !input_empty && self.btw_inflight == 0 && !self.run.is_running {
+                    // Idle with a draft: Ctrl-C discards the draft instead of
+                    // quitting. A second Ctrl-C (now on an empty input) quits.
+                    self.input.clear_buffer();
+                    self.input.picker = None;
+                    self.refresh()?;
+                    return Ok(ControlFlow::Continue(()));
+                }
                 if is_ctrl_c || is_ctrl_d {
                     if self.btw_inflight > 0 {
                         for (_, h) in self.btw_abort.drain(..) {
@@ -1083,9 +1106,9 @@ impl<'a> App<'a> {
 
         if let AgentEvent::CompletionCall {
             input_tokens,
+            output_tokens,
             cached_input_tokens,
             cache_creation_input_tokens,
-            ..
         } = &event
             && self.run.is_running
             && !loop_running
@@ -1104,6 +1127,19 @@ impl<'a> App<'a> {
             );
             let pressure = real_input_tokens as f64 / self.ui.session.context_window as f64;
             if pressure > threshold {
+                // This call happened and is billed even though the run is
+                // about to be stopped: count it here, since the event never
+                // reaches `event_handler::handle_agent_event`.
+                event_handler::apply_completion_usage(
+                    self.ui.session,
+                    self.ui.cfg,
+                    crate::ui::state::TurnUsage {
+                        input_tokens: *input_tokens,
+                        output_tokens: *output_tokens,
+                        cached_input_tokens: *cached_input_tokens,
+                        cache_creation_input_tokens: *cache_creation_input_tokens,
+                    },
+                );
                 if self.run.awaiting_compaction_relief {
                     self.stop_context_exhausted(real_input_tokens, threshold)?;
                     self.run.awaiting_compaction_relief = false;

@@ -832,4 +832,87 @@ mod tests {
         ));
         complete_merge(&state).unwrap();
     }
+
+    /// Commit a file on the worktree branch, dirty the main repo so that
+    /// `try_merge` stashes, leave an untracked file in the worktree, and
+    /// return the merge state after a successful `try_merge`.
+    fn merge_with_stash_and_dirty_worktree(repo: &TempRepo) -> (WorktreeInfo, MergeState) {
+        let info = worktree_info_for(repo, &unique_name("feat"));
+        std::fs::write(info.worktree_path.join("m.txt"), "m\n").unwrap();
+        run(&info.worktree_path, &["add", "m.txt"]);
+        run(&info.worktree_path, &["commit", "-m", "m"]);
+        std::fs::write(info.worktree_path.join("scratch.txt"), "keep me\n").unwrap();
+        std::fs::write(repo.root.join("file.txt"), "main dirty\n").unwrap();
+        repo.cd();
+        let (state, outcome) = try_merge(&info, "main");
+        assert_eq!(outcome, MergeOutcome::Success);
+        assert!(state.stashed, "main repo changes should have been stashed");
+        (info, state)
+    }
+
+    #[test]
+    fn test_complete_merge_non_force_refuses_dirty_worktree_and_pops_stash() {
+        let _lock = acquire_cwd();
+        let repo = TempRepo::new("nonforce", "main");
+        let (info, state) = merge_with_stash_and_dirty_worktree(&repo);
+        let err = complete_merge(&state).expect_err("dirty worktree must not be removed");
+        assert!(err.contains("git worktree remove"), "unexpected: {err}");
+        assert!(
+            !err.starts_with("git worktree remove --force"),
+            "non-force path used --force: {err}"
+        );
+        assert!(!err.contains("stash pop failed"), "unexpected: {err}");
+        // Worktree and its untracked file survive; branch is kept.
+        assert!(info.worktree_path.join("scratch.txt").exists());
+        assert!(branch_exists(&repo.root, &info.branch));
+        // The stash was popped despite the cleanup failure.
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("file.txt")).unwrap(),
+            "main dirty\n"
+        );
+        // A forced retry (stash already restored) then cleans up.
+        let retry = MergeState {
+            stashed: false,
+            ..state
+        };
+        complete_merge_force(&retry).expect("forced cleanup");
+        assert!(!info.worktree_path.exists());
+        assert!(!branch_exists(&repo.root, &info.branch));
+    }
+
+    #[test]
+    fn test_complete_merge_force_removes_dirty_worktree_and_pops_stash() {
+        let _lock = acquire_cwd();
+        let repo = TempRepo::new("force", "main");
+        let (info, state) = merge_with_stash_and_dirty_worktree(&repo);
+        complete_merge_force(&state).expect("force removes dirty worktree");
+        assert!(!info.worktree_path.exists());
+        assert!(!branch_exists(&repo.root, &info.branch));
+        assert!(repo.root.join("m.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("file.txt")).unwrap(),
+            "main dirty\n"
+        );
+    }
+
+    #[test]
+    fn test_complete_merge_reports_both_cleanup_and_pop_errors() {
+        let _lock = acquire_cwd();
+        let repo = TempRepo::new("botherr", "main");
+        let (info, state) = merge_with_stash_and_dirty_worktree(&repo);
+        // Drop the stash so the pop fails too.
+        run(&repo.root, &["stash", "drop"]);
+        let err = complete_merge(&state).expect_err("both steps fail");
+        assert!(err.contains("stash pop failed"), "missing pop error: {err}");
+        assert!(
+            err.contains("git worktree remove"),
+            "missing cleanup error: {err}"
+        );
+        assert!(info.worktree_path.exists());
+        complete_merge_force(&MergeState {
+            stashed: false,
+            ..state
+        })
+        .unwrap();
+    }
 }

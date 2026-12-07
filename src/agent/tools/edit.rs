@@ -101,76 +101,205 @@ fn parse_blocks(raw: &str) -> Result<Vec<EditBlock>, ToolError> {
     Ok(blocks)
 }
 
-enum MatchResult {
+/// A replacement resolved against the LF-normalised file content: the byte
+/// range `start..end` is replaced by `text`. `label` names the block or edit
+/// operation it came from, for error messages.
+pub(crate) struct Replacement {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    pub label: String,
+}
+
+/// Upper bound on the work the fuzzy matcher may do, in Levenshtein matrix
+/// cells (search chars × window chars, summed over all windows). Above it the
+/// fuzzy step is skipped and the usual not-found error is returned, so a huge
+/// SEARCH block against a huge file cannot stall the edit for seconds.
+pub(crate) const FUZZY_MATCH_BUDGET: u64 = 100_000_000;
+
+/// A fuzzy window scoring within this margin of the best one (and not
+/// overlapping it) makes the match ambiguous.
+pub(crate) const FUZZY_AMBIGUITY_MARGIN: f64 = 0.03;
+
+const FUZZY_APPLY_THRESHOLD: f64 = 0.85;
+const FUZZY_SUGGEST_THRESHOLD: f64 = 0.60;
+
+pub(crate) enum MatchResult {
     Exact(usize),
     Normalized(usize, usize),
     FuzzyApply(usize, usize, f64),
     FuzzySuggest(usize, f64, String),
+    /// More than one candidate location (byte offsets into the content).
+    /// `how` describes the matching step that found them ("" for exact).
+    Ambiguous {
+        how: String,
+        starts: Vec<usize>,
+    },
     NotFound,
 }
 
-fn find_best_match(content: &str, search: &str) -> MatchResult {
+/// Byte offset of the start of every line (always includes 0).
+fn line_starts(content: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(content.match_indices('\n').map(|(i, _)| i + 1))
+        .collect()
+}
+
+/// Byte range of the 1-based inclusive line range `start_line..=end_line`,
+/// excluding the newline that terminates `end_line`. `None` when the range is
+/// empty, reversed, or out of bounds.
+fn line_range_to_byte_range(
+    content: &str,
+    starts: &[usize],
+    start_line: usize,
+    end_line: usize,
+) -> Option<(usize, usize)> {
+    if start_line == 0 || start_line > end_line || end_line > content.lines().count() {
+        return None;
+    }
+    let byte_start = starts[start_line - 1];
+    let byte_end = match starts.get(end_line) {
+        Some(&next) => next - 1,
+        None => content.len(),
+    };
+    Some((byte_start, byte_end))
+}
+
+/// Estimated Levenshtein cost of sliding a `search_chars`-long pattern over
+/// every `window`-line window of lines with the given char counts.
+pub(crate) fn fuzzy_cost(search_chars: usize, line_chars: &[usize], window: usize) -> u64 {
+    if window == 0 || line_chars.len() < window {
+        return 0;
+    }
+    let mut window_chars: u64 =
+        line_chars[..window].iter().map(|&c| c as u64).sum::<u64>() + (window as u64 - 1);
+    let mut total = window_chars;
+    for i in window..line_chars.len() {
+        window_chars = window_chars + line_chars[i] as u64 - line_chars[i - window] as u64;
+        total = total.saturating_add(window_chars);
+    }
+    total.saturating_mul(search_chars as u64)
+}
+
+pub(crate) fn find_best_match(content: &str, search: &str) -> MatchResult {
     // Step 1: exact match in original content
-    if let Some(pos) = content.find(search) {
-        return MatchResult::Exact(pos);
+    let exact: Vec<usize> = content.match_indices(search).map(|(i, _)| i).collect();
+    match exact.len() {
+        0 => {}
+        1 => return MatchResult::Exact(exact[0]),
+        _ => {
+            return MatchResult::Ambiguous {
+                how: String::new(),
+                starts: exact,
+            };
+        }
     }
 
     // Step 2: normalized match in full text
     let content_norm = NormalizedText::new(content);
     let search_norm = normalize_whitespace(search);
-    if let Some(norm_pos) = content_norm.text.find(&search_norm)
-        && let Some((byte_start, byte_end)) =
-            content_norm.original_range(norm_pos, search_norm.len())
-    {
-        return MatchResult::Normalized(byte_start, byte_end);
+    if !search_norm.is_empty() {
+        let found: Vec<(usize, usize)> = content_norm
+            .text
+            .match_indices(&search_norm)
+            .filter_map(|(pos, _)| content_norm.original_range(pos, search_norm.len()))
+            .collect();
+        match found.len() {
+            0 => {}
+            1 => return MatchResult::Normalized(found[0].0, found[0].1),
+            _ => {
+                return MatchResult::Ambiguous {
+                    how: " after whitespace normalization".to_string(),
+                    starts: found.into_iter().map(|(s, _)| s).collect(),
+                };
+            }
+        }
     }
 
     // Step 3: fuzzy line-level matching
     let search_lines: Vec<&str> = search.lines().collect();
     let content_lines: Vec<&str> = content.lines().collect();
+    let n = search_lines.len();
 
-    if search_lines.is_empty() || content_lines.len() < search_lines.len() {
+    if n == 0 || content_lines.len() < n {
         return MatchResult::NotFound;
     }
 
-    let search_norm_lines: Vec<String> = search_lines
+    let search_norm_joined = search_lines
+        .iter()
+        .map(|l| normalize_whitespace(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let norm_lines: Vec<String> = content_lines
         .iter()
         .map(|l| normalize_whitespace(l))
         .collect();
-    let search_norm_joined = search_norm_lines.join("\n");
+    let norm_line_chars: Vec<usize> = norm_lines.iter().map(|l| l.chars().count()).collect();
+    let search_chars = search_norm_joined.chars().count();
 
-    let mut best_sim = 0.0f64;
-    let mut best_start = 0usize;
-
-    for start in 0..=content_lines.len() - search_lines.len() {
-        let window_norm: String = content_lines[start..start + search_lines.len()]
-            .iter()
-            .map(|l| normalize_whitespace(l))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let sim = levenshtein_similarity(&search_norm_joined, &window_norm);
-        if sim > best_sim {
-            best_sim = sim;
-            best_start = start;
-        }
-        if sim >= 0.999 {
-            break;
-        }
+    if fuzzy_cost(search_chars, &norm_line_chars, n) > FUZZY_MATCH_BUDGET {
+        tracing::debug!(
+            search_chars,
+            lines = content_lines.len(),
+            "edit: fuzzy matching skipped, input exceeds budget"
+        );
+        return MatchResult::NotFound;
     }
 
-    if best_sim >= 0.85 {
-        let byte_start: usize = content_lines[..best_start]
-            .iter()
-            .map(|l| l.len() + 1)
-            .sum();
-        let byte_end = byte_start
-            + content_lines[best_start..best_start + search_lines.len()]
-                .iter()
-                .map(|l| l.len() + 1)
-                .sum::<usize>()
-                .saturating_sub(1);
-        MatchResult::FuzzyApply(byte_start, byte_end, best_sim)
-    } else if best_sim >= 0.60 {
+    let mut sims = Vec::with_capacity(content_lines.len() - n + 1);
+    for start in 0..=content_lines.len() - n {
+        let window_chars: usize = norm_line_chars[start..start + n].iter().sum::<usize>() + (n - 1);
+        // Levenshtein distance is at least the length difference, so this
+        // is an upper bound on the similarity: windows that cannot reach the
+        // suggestion threshold are skipped without changing the outcome.
+        let max_len = search_chars.max(window_chars);
+        if max_len > 0 {
+            let bound = 1.0 - search_chars.abs_diff(window_chars) as f64 / max_len as f64;
+            if bound < FUZZY_SUGGEST_THRESHOLD {
+                sims.push(0.0);
+                continue;
+            }
+        }
+        let window_norm = norm_lines[start..start + n].join("\n");
+        sims.push(levenshtein_similarity(&search_norm_joined, &window_norm));
+    }
+
+    // First window with the highest similarity.
+    let (best_start, best_sim) =
+        sims.iter()
+            .copied()
+            .enumerate()
+            .fold(
+                (0usize, 0.0f64),
+                |acc, (i, s)| if s > acc.1 { (i, s) } else { acc },
+            );
+
+    if best_sim >= FUZZY_APPLY_THRESHOLD {
+        // Other non-overlapping windows scoring nearly as well mean the
+        // block exists more than once (near-duplicates): refuse to guess.
+        let mut order: Vec<usize> = (0..sims.len())
+            .filter(|&i| sims[i] >= best_sim - FUZZY_AMBIGUITY_MARGIN)
+            .collect();
+        order.sort_by(|&a, &b| sims[b].total_cmp(&sims[a]).then(a.cmp(&b)));
+        let mut picked: Vec<usize> = Vec::new();
+        for i in order {
+            if picked.iter().all(|&p| p.abs_diff(i) >= n) {
+                picked.push(i);
+            }
+        }
+        let starts = line_starts(content);
+        if picked.len() > 1 {
+            picked.sort_unstable();
+            return MatchResult::Ambiguous {
+                how: format!(" by fuzzy matching (best {:.0}% similar)", best_sim * 100.0),
+                starts: picked.into_iter().map(|i| starts[i]).collect(),
+            };
+        }
+        match line_range_to_byte_range(content, &starts, best_start + 1, best_start + n) {
+            Some((s, e)) => MatchResult::FuzzyApply(s, e, best_sim),
+            None => MatchResult::NotFound,
+        }
+    } else if best_sim >= FUZZY_SUGGEST_THRESHOLD {
         let preview: String = search_lines
             .iter()
             .take(3)
@@ -183,25 +312,37 @@ fn find_best_match(content: &str, search: &str) -> MatchResult {
     }
 }
 
-fn count_exact_matches(content: &str, search: &str) -> usize {
-    content.match_indices(search).count()
+/// "  Line N: text" for each byte offset, used in ambiguity errors.
+fn describe_matches(content: &str, byte_starts: &[usize]) -> String {
+    let starts = line_starts(content);
+    byte_starts
+        .iter()
+        .map(|&byte_idx| {
+            let line_num = match starts.binary_search(&byte_idx) {
+                Ok(i) => i + 1,
+                Err(i) => i,
+            };
+            let ls = starts.get(line_num - 1).copied().unwrap_or(0);
+            let le = content[ls..]
+                .find('\n')
+                .map(|e| ls + e)
+                .unwrap_or(content.len());
+            let text: String = content[ls..le].chars().take(100).collect();
+            format!("  Line {}: {}", line_num, text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-async fn handle_similarity(
+fn handle_similarity(
     path: &str,
     block: &str,
     content: &str,
-) -> Result<(Vec<String>, Vec<(usize, usize, String)>), ToolError> {
+) -> Result<(Vec<String>, Vec<Replacement>), ToolError> {
     let blocks = parse_blocks(block)?;
 
-    struct ResolvedSim {
-        byte_start: usize,
-        byte_end: usize,
-        replace: String,
-        note: String,
-    }
-
-    let mut resolved: Vec<ResolvedSim> = Vec::new();
+    let mut notes = Vec::new();
+    let mut resolved: Vec<Replacement> = Vec::new();
 
     for (i, blk) in blocks.iter().enumerate() {
         let label = if blocks.len() > 1 {
@@ -209,43 +350,18 @@ async fn handle_similarity(
         } else {
             String::new()
         };
+        let mut push = |start: usize, end: usize, text: String| {
+            resolved.push(Replacement {
+                start,
+                end,
+                text,
+                label: format!("Block {}", i + 1),
+            });
+        };
 
         match find_best_match(content, &blk.search) {
             MatchResult::Exact(pos) => {
-                let count = count_exact_matches(content, &blk.search);
-                if count > 1 {
-                    let line_starts: Vec<usize> = std::iter::once(0)
-                        .chain(content.match_indices('\n').map(|(i, _)| i + 1))
-                        .collect();
-
-                    let mut match_info = Vec::new();
-                    for byte_idx in content.match_indices(&blk.search).map(|(i, _)| i) {
-                        let line_num = match line_starts.binary_search(&byte_idx) {
-                            Ok(i) => i + 1,
-                            Err(i) => i,
-                        };
-                        let ls = line_starts.get(line_num - 1).copied().unwrap_or(0);
-                        let le = content[ls..]
-                            .find('\n')
-                            .map(|e| ls + e)
-                            .unwrap_or(content.len());
-                        let text: String = content[ls..le].chars().take(100).collect();
-                        match_info.push(format!("  Line {}: {}", line_num, text));
-                    }
-
-                    return Err(ToolError::Msg(format!(
-                        "{label}search text matched {} times in {}:\n{}\n\nAdd more surrounding context to the SEARCH block to make it unique.",
-                        count,
-                        path,
-                        match_info.join("\n"),
-                    )));
-                }
-                resolved.push(ResolvedSim {
-                    byte_start: pos,
-                    byte_end: pos + blk.search.len(),
-                    replace: blk.replace.clone(),
-                    note: String::new(),
-                });
+                push(pos, pos + blk.search.len(), blk.replace.clone());
             }
             MatchResult::Normalized(start, end) => {
                 let mut replace = blk.replace.clone();
@@ -255,20 +371,21 @@ async fn handle_similarity(
                 {
                     replace.push('\n');
                 }
-                resolved.push(ResolvedSim {
-                    byte_start: start,
-                    byte_end: end,
-                    replace,
-                    note: "matched after whitespace normalization".to_string(),
-                });
+                push(start, end, replace);
+                notes.push("matched after whitespace normalization".to_string());
             }
             MatchResult::FuzzyApply(start, end, sim) => {
-                resolved.push(ResolvedSim {
-                    byte_start: start,
-                    byte_end: end,
-                    replace: blk.replace.clone(),
-                    note: format!("fuzzy match, {:.0}% similarity", sim * 100.0),
-                });
+                push(start, end, blk.replace.clone());
+                notes.push(format!("fuzzy match, {:.0}% similarity", sim * 100.0));
+            }
+            MatchResult::Ambiguous { how, starts } => {
+                return Err(ToolError::Msg(format!(
+                    "{label}search text matched {} times in {}{}:\n{}\n\nAdd more surrounding context to the SEARCH block to make it unique.",
+                    starts.len(),
+                    path,
+                    how,
+                    describe_matches(content, &starts),
+                )));
             }
             MatchResult::FuzzySuggest(line, sim, preview) => {
                 return Err(ToolError::Msg(format!(
@@ -288,17 +405,7 @@ async fn handle_similarity(
         }
     }
 
-    let mut notes = Vec::new();
-    let mut ranges = Vec::new();
-
-    for rb in &resolved {
-        if !rb.note.is_empty() {
-            notes.push(rb.note.clone());
-        }
-        ranges.push((rb.byte_start, rb.byte_end, rb.replace.clone()));
-    }
-
-    Ok((notes, ranges))
+    Ok((notes, resolved))
 }
 
 // ── V2: Hashedit (tag-based) ────────────────────────────────────────────
@@ -338,14 +445,16 @@ fn extract_line_info(lines_raw: &str) -> Result<Vec<(usize, String)>, ToolError>
 }
 
 fn validate_tag(content_lines: &[&str], line_num: usize, tag: &str) -> Result<(), ToolError> {
-    let idx = line_num.saturating_sub(1);
-    let actual = content_lines.get(idx).ok_or_else(|| {
-        ToolError::Msg(format!(
-            "Line {} is out of range (file has {} lines)",
-            line_num,
-            content_lines.len()
-        ))
-    })?;
+    let actual = line_num
+        .checked_sub(1)
+        .and_then(|idx| content_lines.get(idx))
+        .ok_or_else(|| {
+            ToolError::Msg(format!(
+                "Line {} is out of range (file has {} lines; lines are numbered from 1)",
+                line_num,
+                content_lines.len()
+            ))
+        })?;
     let expected = crc32_hex(actual.as_bytes());
     if expected != tag {
         return Err(ToolError::Msg(format!(
@@ -356,40 +465,12 @@ fn validate_tag(content_lines: &[&str], line_num: usize, tag: &str) -> Result<()
     Ok(())
 }
 
-fn line_range_to_byte_range(
-    content_lines: &[&str],
-    start_line: usize,
-    end_line: usize,
-) -> (usize, usize) {
-    if content_lines.is_empty() || start_line == 0 || start_line > content_lines.len() {
-        return (0, 0);
-    }
-    let end_line = end_line.min(content_lines.len());
-
-    // Byte position before start_line
-    let byte_start: usize = content_lines[..start_line.saturating_sub(1)]
-        .iter()
-        .map(|l| l.len() + 1)
-        .sum();
-
-    // The +1 per line accounts for newline separators; saturating_sub(1)
-    // removes the phantom newline from the last line in the range.
-    let byte_end = byte_start
-        + content_lines[start_line.saturating_sub(1)..end_line]
-            .iter()
-            .map(|l| l.len() + 1)
-            .sum::<usize>()
-            .saturating_sub(1);
-
-    (byte_start, byte_end)
-}
-
-async fn handle_hashedit(
+fn handle_hashedit(
     path: &str,
     file_crc: &str,
     edits: &[EditOp],
     content: &str,
-) -> Result<(Vec<String>, Vec<(usize, usize, String)>), ToolError> {
+) -> Result<(Vec<String>, Vec<Replacement>), ToolError> {
     // Validate file-level CRC
     let actual_crc = crc32_hex(content.as_bytes());
     if actual_crc != file_crc {
@@ -400,6 +481,7 @@ async fn handle_hashedit(
     }
 
     let content_lines: Vec<&str> = content.lines().collect();
+    let starts = line_starts(content);
     let notes = Vec::new();
     let mut ranges = Vec::new();
 
@@ -410,7 +492,7 @@ async fn handle_hashedit(
             String::new()
         };
 
-        match (&op.line, &op.lines) {
+        let (start_line, end_line) = match (&op.line, &op.lines) {
             (Some(single_line), None) => {
                 let (line_num, tag) = parse_tagged_line(single_line).ok_or_else(|| {
                     ToolError::Msg(format!(
@@ -420,10 +502,7 @@ async fn handle_hashedit(
                 })?;
                 validate_tag(&content_lines, line_num, &tag)
                     .map_err(|e| ToolError::Msg(format!("{}{}", label, e)))?;
-
-                let (byte_start, byte_end) =
-                    line_range_to_byte_range(&content_lines, line_num, line_num);
-                ranges.push((byte_start, byte_end, op.text.clone()));
+                (line_num, line_num)
             }
             (None, Some(multi_lines)) => {
                 let entries = extract_line_info(multi_lines)?;
@@ -431,11 +510,13 @@ async fn handle_hashedit(
                     validate_tag(&content_lines, line_num, tag)
                         .map_err(|e| ToolError::Msg(format!("{}{}", label, e)))?;
                 }
-                let start_line = entries[0].0;
-                let end_line = entries[entries.len() - 1].0;
-                let (byte_start, byte_end) =
-                    line_range_to_byte_range(&content_lines, start_line, end_line);
-                ranges.push((byte_start, byte_end, op.text.clone()));
+                if let Some(w) = entries.windows(2).find(|w| w[1].0 < w[0].0) {
+                    return Err(ToolError::Msg(format!(
+                        "{}'lines' must be in file order: line {} is followed by line {}. Copy the tagged lines from the read output top to bottom.",
+                        label, w[0].0, w[1].0
+                    )));
+                }
+                (entries[0].0, entries[entries.len() - 1].0)
             }
             (Some(_), Some(_)) => {
                 return Err(ToolError::Msg(format!(
@@ -449,10 +530,178 @@ async fn handle_hashedit(
                     label
                 )));
             }
-        }
+        };
+
+        let (byte_start, byte_end) =
+            line_range_to_byte_range(content, &starts, start_line, end_line).ok_or_else(|| {
+                ToolError::Msg(format!(
+                    "{}invalid line range {}..{} (file has {} lines)",
+                    label,
+                    start_line,
+                    end_line,
+                    content_lines.len()
+                ))
+            })?;
+        ranges.push(Replacement {
+            start: byte_start,
+            end: byte_end,
+            text: op.text.clone(),
+            label: format!("Edit {}", i + 1),
+        });
     }
 
     Ok((notes, ranges))
+}
+
+// ── Applying replacements ───────────────────────────────────────────────
+
+/// 1-based line number of byte offset `pos`.
+fn line_of(content: &str, pos: usize) -> usize {
+    content.as_bytes()[..pos.min(content.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// Sort replacements by position and check that each one is a valid,
+/// char-boundary-aligned range inside `content` and that no two overlap.
+pub(crate) fn validate_replacements(
+    content: &str,
+    reps: &mut [Replacement],
+) -> Result<(), ToolError> {
+    for r in reps.iter() {
+        if r.start > r.end
+            || r.end > content.len()
+            || !content.is_char_boundary(r.start)
+            || !content.is_char_boundary(r.end)
+        {
+            return Err(ToolError::Msg(format!(
+                "Internal error: {} resolved to an invalid range {}..{} (file is {} bytes). Re-read the file and retry.",
+                r.label,
+                r.start,
+                r.end,
+                content.len()
+            )));
+        }
+    }
+    reps.sort_by_key(|r| (r.start, r.end));
+    for w in reps.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if b.start < a.end || b.start == a.start {
+            return Err(ToolError::Msg(format!(
+                "{} (lines {}-{}) and {} (lines {}-{}) overlap. Each edit must change a separate region of the file; merge overlapping changes into a single edit.",
+                a.label,
+                line_of(content, a.start),
+                line_of(content, a.end),
+                b.label,
+                line_of(content, b.start),
+                line_of(content, b.end),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Line-ending layout of the raw file, used to map offsets in the
+/// LF-normalised content back to the raw bytes and to pick the ending for
+/// newly inserted lines.
+pub(crate) struct LineEndings {
+    /// Normalised offsets of every `\n` that was `\r\n` on disk (sorted).
+    crlf_at: Vec<usize>,
+    /// Ending used for inserted lines when no local ending applies.
+    dominant: &'static str,
+}
+
+impl LineEndings {
+    pub(crate) fn scan(raw: &str) -> Self {
+        let bytes = raw.as_bytes();
+        let mut crlf_at = Vec::new();
+        let mut lf = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                if i > 0 && bytes[i - 1] == b'\r' {
+                    // Each earlier CRLF (and this one) loses its `\r`.
+                    crlf_at.push(i - crlf_at.len() - 1);
+                } else {
+                    lf += 1;
+                }
+            }
+        }
+        let dominant = if !crlf_at.is_empty() && crlf_at.len() >= lf {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        LineEndings { crlf_at, dominant }
+    }
+
+    fn is_crlf(&self, norm_pos: usize) -> bool {
+        self.crlf_at.binary_search(&norm_pos).is_ok()
+    }
+
+    /// Raw offset of normalised offset `pos`.
+    fn to_raw(&self, pos: usize) -> usize {
+        pos + self.crlf_at.partition_point(|&x| x < pos)
+    }
+
+    /// Ending for newlines inside a replacement of `start..end`: the
+    /// majority ending of the replaced lines, else the ending of the line
+    /// the range sits on, else the file's dominant ending.
+    fn ending_for(&self, content: &str, start: usize, end: usize) -> &'static str {
+        let (mut crlf, mut lf) = (0usize, 0usize);
+        for (i, _) in content[start..end].match_indices('\n') {
+            if self.is_crlf(start + i) {
+                crlf += 1;
+            } else {
+                lf += 1;
+            }
+        }
+        if crlf > lf {
+            return "\r\n";
+        }
+        if lf > crlf {
+            return "\n";
+        }
+        if crlf == 0
+            && let Some(i) = content[end..].find('\n')
+        {
+            return if self.is_crlf(end + i) { "\r\n" } else { "\n" };
+        }
+        self.dominant
+    }
+}
+
+/// Apply sorted, validated replacements (offsets into the LF-normalised
+/// `content`) to the `raw` file text. Untouched bytes, including each
+/// line's original ending, are copied verbatim.
+pub(crate) fn apply_replacements(
+    raw: &str,
+    content: &str,
+    reps: &[Replacement],
+) -> Result<String, ToolError> {
+    let endings = LineEndings::scan(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for r in reps {
+        let (rs, re) = (endings.to_raw(r.start), endings.to_raw(r.end));
+        let before = raw.get(cursor..rs).filter(|_| raw.is_char_boundary(re));
+        let Some(before) = before else {
+            return Err(ToolError::Msg(
+                "Internal error: edit range exceeds file bounds. The file may have changed. Re-read and retry."
+                    .to_string(),
+            ));
+        };
+        out.push_str(before);
+        let text = r.text.replace("\r\n", "\n");
+        match endings.ending_for(content, r.start, r.end) {
+            "\n" => out.push_str(&text),
+            ending => out.push_str(&text.replace('\n', ending)),
+        }
+        cursor = re;
+    }
+    out.push_str(raw.get(cursor..).unwrap_or(""));
+    Ok(out)
 }
 
 // ── Tool implementation ──────────────────────────────────────────────────
@@ -522,14 +771,29 @@ impl Tool for EditTool {
         let coaching = check_perm_path(&self.permission, &self.ask_tx, "edit", &path).await?;
 
         let bytes = tokio::fs::read(&path).await?;
-        let has_crlf = bytes.windows(2).any(|w| w == b"\r\n");
-        let content = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        // Refuse non-UTF-8 files (like the read tool does): a lossy decode
+        // followed by a whole-file rewrite would turn every invalid byte
+        // into U+FFFD.
+        let raw = String::from_utf8(bytes).map_err(|e| {
+            ToolError::Msg(format!(
+                "'{}' is not valid UTF-8 (invalid byte at offset {}); the edit tool only edits UTF-8 text files and will not modify it.",
+                path,
+                e.utf8_error().valid_up_to()
+            ))
+        })?;
+        // Matching and hashedit CRCs work on LF-normalised text; offsets are
+        // mapped back to `raw` when applying, so each line keeps its ending.
+        let content = raw.replace("\r\n", "\n");
 
         // Determine mode: V1 (block) or V2 (edits)
-        let (notes, mut ranges) = if let Some(ref block) = args.block {
-            handle_similarity(&path, block, &content).await?
+        let (notes, mut reps) = if let Some(ref block) = args.block {
+            // Fuzzy matching is CPU-bound; keep it off the async runtime.
+            let (p, b, c) = (path.clone(), block.clone(), content.clone());
+            tokio::task::spawn_blocking(move || handle_similarity(&p, &b, &c))
+                .await
+                .map_err(|e| ToolError::Msg(format!("edit matching failed: {}", e)))??
         } else if let (Some(file_crc), Some(edits)) = (&args.file_crc, &args.edits) {
-            handle_hashedit(&path, file_crc, edits, &content).await?
+            handle_hashedit(&path, file_crc, edits, &content)?
         } else if args.block.is_some() {
             // block was Some but empty or parse failed — handle_similarity already errored
             unreachable!()
@@ -540,28 +804,9 @@ impl Tool for EditTool {
             ));
         };
 
-        let edit_count = ranges.len();
-
-        // Apply last-to-first so earlier byte positions remain valid
-        ranges.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-
-        let mut modified = content;
-
-        for (byte_start, byte_end, replace) in &ranges {
-            if *byte_end > modified.len() || *byte_start > modified.len() {
-                return Err(ToolError::Msg(
-                    "Internal error: edit range exceeds file bounds. The file may have changed. Re-read and retry."
-                        .to_string(),
-                ));
-            }
-            modified.replace_range(*byte_start..*byte_end, replace);
-        }
-
-        let output = if has_crlf {
-            modified.replace('\n', "\r\n")
-        } else {
-            modified
-        };
+        let edit_count = reps.len();
+        validate_replacements(&content, &mut reps)?;
+        let output = apply_replacements(&raw, &content, &reps)?;
 
         crate::fs::atomic_write(&path, &output).await?;
         crate::agent::tools::untrack_read_path(&path);

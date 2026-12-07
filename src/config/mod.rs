@@ -58,6 +58,10 @@ pub struct Config {
     pub max_read_lines: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bash_output_lines: Option<u64>,
+    /// Default bash timeout in seconds when the model passes none; `0`
+    /// disables it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_grep_results: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,6 +199,11 @@ pub struct Config {
     #[cfg(feature = "acp")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_port: Option<u16>,
+    /// Token a TCP ACP client must send as its first line. Required to bind
+    /// a non-loopback `acp_host`; `ZEROSTACK_ACP_TOKEN` overrides it.
+    #[cfg(feature = "acp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_system: Option<types::EditSystem>,
     #[cfg(feature = "subagents")]
@@ -413,6 +422,13 @@ impl Config {
     /// "no bash output truncation" behaviour.
     pub fn resolve_max_bash_output_lines(&self) -> Option<u64> {
         self.max_bash_output_lines
+    }
+
+    /// Timeout in seconds for bash calls that do not pass one. `0` means no
+    /// timeout.
+    pub fn resolve_bash_timeout_secs(&self) -> u64 {
+        self.bash_timeout_secs
+            .unwrap_or(crate::agent::tools::bash::DEFAULT_BASH_TIMEOUT_SECS)
     }
 
     /// LSP configuration, `Some` only when an `[lsp]` table exists with

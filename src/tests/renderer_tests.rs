@@ -431,3 +431,51 @@ fn show_welcome_toggles_lazygit_shortcut() {
         "welcome should hide Ctrl+H when --disable-lazygit is set: {disabled}"
     );
 }
+
+mod scroll_bounds {
+    use crate::ui::feed::BlockStyle;
+    use crate::ui::renderer::{FakeBackend, Renderer};
+
+    fn renderer_with_lines(n: usize) -> Renderer {
+        let mut r = Renderer::with_backend(Box::new(FakeBackend::new(80, 24)));
+        for i in 0..n {
+            r.feed_mut()
+                .push_line(BlockStyle::Plain, format!("line {i}"));
+        }
+        r
+    }
+
+    /// Scrolled to the top with a tall input box, then the input shrinks: the
+    /// viewport grows, so the old offset points past the top. It must be
+    /// clamped instead of underflowing the scroll indicator's arithmetic.
+    #[test]
+    fn shrinking_input_clamps_scroll_offset() {
+        let mut r = renderer_with_lines(40);
+        r.sync_input_height("a\nb\nc\nd\ne\nf").unwrap();
+        r.scroll_to_top();
+        let tall_input_offset = r.scroll_offset();
+        assert!(tall_input_offset > 0);
+        r.sync_input_height("").unwrap();
+        let max = r.buffer_len().saturating_sub(r.visible_lines());
+        assert!(
+            r.scroll_offset() <= max,
+            "offset {} must be clamped to {max}",
+            r.scroll_offset()
+        );
+        assert!(r.scroll_offset() < tall_input_offset);
+        // Drawing the scrolled viewport (with its indicator) must not panic.
+        r.render_viewport().unwrap();
+    }
+
+    /// Even an out-of-range offset never panics the draw (debug overflow
+    /// checks) and is pulled back in range.
+    #[test]
+    fn render_viewport_survives_oversized_offset() {
+        let mut r = renderer_with_lines(40);
+        r.set_scroll_offset_for_test(10_000);
+        r.render_viewport().unwrap();
+        let max = r.buffer_len().saturating_sub(r.visible_lines());
+        assert_eq!(r.scroll_offset(), max);
+        assert!(r.captured_output().contains("SCROLL 0%"));
+    }
+}

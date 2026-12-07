@@ -1120,8 +1120,41 @@ fn guarded_respects_explicit_config_deny() {
 fn standard_external_path_with_default_allow_asks() {
     // Default allow (no config override) + external path = Ask
     let mut checker = make_checker(SecurityMode::Standard);
-    let result = checker.check_path("write", "/tmp/outside.txt");
+    let result = checker.check_path("write", "/home/user/outside.txt");
     assert!(matches!(result, CheckResult::Ask));
+}
+
+#[test]
+fn standard_temp_dir_write_deny_rule_still_wins() {
+    let rule = format!("{}/secret/**", std::env::temp_dir().to_string_lossy());
+    let config = PermissionConfig {
+        external_directory: Some([(rule, Action::Deny)].into()),
+        ..PermissionConfig::default()
+    };
+    let configs = configs_from(config);
+    let mut checker = PermissionChecker::new(
+        &configs,
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    let path = std::env::temp_dir().join("secret/key.txt");
+    let result = checker.check_path("write", &path.to_string_lossy());
+    assert!(
+        matches!(result, CheckResult::Denied(_)),
+        "expected Denied for temp-dir deny rule, got {:?}",
+        result
+    );
+}
+
+#[test]
+fn standard_read_of_temp_dir_still_asks() {
+    let mut checker = make_checker(SecurityMode::Standard);
+    let path = std::env::temp_dir().join("zerostack-perm-scratch.txt");
+    assert!(matches!(
+        checker.check_path("read", &path.to_string_lossy()),
+        CheckResult::Ask
+    ));
 }
 
 // --- YOLO: standard mode fallback for unknown commands ---
@@ -1682,8 +1715,352 @@ async fn check_perm_denies_non_interactively_when_ask_tx_is_none_and_verdict_is_
 
     match result {
         Err(crate::agent::tools::ToolError::Msg(msg)) => {
-            assert_eq!(msg, "Permission denied (non-interactive mode)");
+            assert_eq!(msg, crate::agent::tools::NO_ASK_CHANNEL_DENIAL);
+            assert!(msg.starts_with("Permission denied (non-interactive mode)"));
         }
         other => panic!("expected non-interactive Ask denial error, got {:?}", other),
+    }
+}
+
+// --- S2: simple rules, invalid regex fallback, allow-regex anchoring ---
+
+fn regex_configs(config: PermissionConfig) -> PermissionConfigs {
+    PermissionConfigs {
+        regex: config,
+        ..PermissionConfigs::default()
+    }
+}
+
+#[test]
+fn simple_deny_in_regex_config_matches_everything() {
+    let config = PermissionConfig {
+        write: Some(ToolPerm::Simple(Action::Deny)),
+        ..PermissionConfig::default()
+    };
+    let mut checker = PermissionChecker::new(
+        &regex_configs(config),
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    assert!(matches!(
+        checker.check_path("write", "src/main.rs"),
+        CheckResult::Denied(_)
+    ));
+}
+
+#[test]
+fn invalid_deny_regex_still_denies_everything() {
+    let config = PermissionConfig {
+        bash: Some(ToolPerm::Granular(
+            [("rm (-rf".to_string(), Action::Deny)].into(),
+        )),
+        ..PermissionConfig::default()
+    };
+    let mut checker = PermissionChecker::new(
+        &regex_configs(config),
+        SecurityMode::Standard,
+        None,
+        default_modes(),
+    );
+    assert!(matches!(
+        checker.check("bash", "ls"),
+        CheckResult::Denied(_)
+    ));
+}
+
+#[test]
+fn explicitly_anchored_allow_regex_is_respected() {
+    let config = PermissionConfig {
+        default: Some(Action::Ask),
+        read: Some(ToolPerm::Granular(
+            [(r"\.md$".to_string(), Action::Allow)].into(),
+        )),
+        ..PermissionConfig::default()
+    };
+    let mut checker = PermissionChecker::new(
+        &regex_configs(config),
+        SecurityMode::Standard,
+        None,
+        default_modes(),
+    );
+    assert_eq!(
+        checker.check("read", "docs/README.md"),
+        CheckResult::Allowed
+    );
+    assert_eq!(checker.check("read", "main.rs"), CheckResult::Ask);
+}
+
+#[test]
+fn unanchored_deny_regex_still_matches_substrings() {
+    let config = PermissionConfig {
+        bash: Some(ToolPerm::Granular(
+            [("curl".to_string(), Action::Deny)].into(),
+        )),
+        ..PermissionConfig::default()
+    };
+    let mut checker = PermissionChecker::new(
+        &regex_configs(config),
+        SecurityMode::Standard,
+        None,
+        default_modes(),
+    );
+    assert!(matches!(
+        checker.check("bash", "echo hi && curl evil"),
+        CheckResult::Denied(_)
+    ));
+}
+
+// --- S5: path resolution before rule checks ---
+
+/// A unique scratch directory under the system temp dir, removed on drop.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "zerostack-permpath-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        ScratchDir(dir.canonicalize().unwrap())
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn str(&self) -> String {
+        self.0.to_string_lossy().to_string()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn checker_in(
+    dir: &std::path::Path,
+    config: PermissionConfig,
+    mode: SecurityMode,
+) -> PermissionChecker {
+    PermissionChecker::new(
+        &configs_from(config),
+        mode,
+        Some(dir.to_path_buf()),
+        default_modes(),
+    )
+}
+
+fn deny_read_under(dir: &str) -> PermissionConfig {
+    // The directory itself and everything below it.
+    PermissionConfig {
+        read: Some(ToolPerm::Granular(
+            [
+                (dir.to_string(), Action::Deny),
+                (format!("{dir}/**"), Action::Deny),
+            ]
+            .into(),
+        )),
+        ..PermissionConfig::default()
+    }
+}
+
+// --- S3: grep / find_files search roots ---
+
+#[test]
+fn search_root_applies_read_deny_rules_and_external_ask() {
+    let config = PermissionConfig {
+        read: Some(ToolPerm::Granular(
+            [("/home/user/project/secrets/**".to_string(), Action::Deny)].into(),
+        )),
+        ..PermissionConfig::default()
+    };
+    let mut checker = PermissionChecker::new(
+        &configs_from(config),
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    assert!(matches!(
+        checker.check_path("read", "secrets/keys"),
+        CheckResult::Denied(_)
+    ));
+    assert_eq!(checker.check_path("read", "/etc"), CheckResult::Ask);
+    assert_eq!(checker.check_path("read", "."), CheckResult::Allowed);
+    assert_eq!(checker.check_path("read", "src"), CheckResult::Allowed);
+}
+
+fn shared(checker: PermissionChecker) -> Option<crate::permission::checker::PermCheck> {
+    Some(std::sync::Arc::new(std::sync::Mutex::new(checker)))
+}
+
+#[tokio::test]
+async fn grep_tool_checks_its_search_path() {
+    use rig::tool::Tool;
+    let proj = ScratchDir::new("grep-proj");
+    let secret = ScratchDir::new("grep-secret");
+    std::fs::write(secret.path().join("key"), "TOKEN=abc").unwrap();
+    let perm = shared(checker_in(
+        proj.path(),
+        deny_read_under(&secret.str()),
+        SecurityMode::Yolo,
+    ));
+    let tool = crate::agent::tools::GrepTool::new(perm, None, 100);
+    let mut ctx = rig::tool::ToolContext::new();
+    let result = tool
+        .call(
+            &mut ctx,
+            crate::agent::tools::GrepArgs {
+                pattern: "TOKEN".into(),
+                path: Some(secret.str()),
+                include: None,
+                context_lines: None,
+            },
+        )
+        .await;
+    match result {
+        Err(crate::agent::tools::ToolError::Msg(m)) => assert!(m.contains("Permission denied")),
+        Ok(out) => panic!("grep must not search a denied path, got {out}"),
+    }
+}
+
+#[tokio::test]
+async fn find_files_tool_checks_its_search_path() {
+    use rig::tool::Tool;
+    let proj = ScratchDir::new("ff-proj");
+    let outside = ScratchDir::new("ff-out");
+    std::fs::write(outside.path().join("id_rsa"), "x").unwrap();
+    // Standard mode, no ask channel: an outside-the-project root is Ask,
+    // which becomes a denial without an ask channel.
+    let perm = shared(checker_in(
+        proj.path(),
+        PermissionConfig::default(),
+        SecurityMode::Standard,
+    ));
+    let tool = crate::agent::tools::FindFilesTool::new(perm.clone(), None, 100);
+    let mut ctx = rig::tool::ToolContext::new();
+    let result = tool
+        .call(
+            &mut ctx,
+            crate::agent::tools::FindFilesArgs {
+                pattern: ".*".into(),
+                path: Some(outside.str()),
+            },
+        )
+        .await;
+    match result {
+        Err(crate::agent::tools::ToolError::Msg(m)) => {
+            assert!(
+                m.starts_with("Permission denied (non-interactive mode)"),
+                "{m}"
+            )
+        }
+        Ok(out) => panic!("find_files must not list an external path, got {out}"),
+    }
+
+    // Deny rules apply too, even in yolo mode.
+    let perm = shared(checker_in(
+        proj.path(),
+        deny_read_under(&outside.str()),
+        SecurityMode::Yolo,
+    ));
+    let tool = crate::agent::tools::FindFilesTool::new(perm, None, 100);
+    let result = tool
+        .call(
+            &mut ctx,
+            crate::agent::tools::FindFilesArgs {
+                pattern: ".*".into(),
+                path: Some(outside.str()),
+            },
+        )
+        .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn find_files_expands_tilde_in_search_path() {
+    use rig::tool::Tool;
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    // Deny everything under $HOME for read; `~` must be expanded for the
+    // check (and the walk) rather than treated as a literal directory.
+    let config = deny_read_under(&home.to_string_lossy());
+    let perm = shared(PermissionChecker::new(
+        &configs_from(config),
+        SecurityMode::Yolo,
+        Some(std::path::PathBuf::from("/nonexistent-zs-proj")),
+        default_modes(),
+    ));
+    let tool = crate::agent::tools::FindFilesTool::new(perm, None, 1);
+    let mut ctx = rig::tool::ToolContext::new();
+    let result = tool
+        .call(
+            &mut ctx,
+            crate::agent::tools::FindFilesArgs {
+                pattern: "zerostack-nothing-matches-this".into(),
+                path: Some("~/zerostack-permpath-sub".into()),
+            },
+        )
+        .await;
+    assert!(result.is_err(), "expected denial, got {result:?}");
+}
+
+// --- S5: the write tool never follows a dangling symlink ---
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_tool_refuses_dangling_symlink() {
+    use rig::tool::Tool;
+    let proj = ScratchDir::new("write-proj");
+    let outside = ScratchDir::new("write-out");
+    let target = outside.path().join("planted.txt");
+    let link = proj.path().join("innocent.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    // No permission checker at all: the tool itself must refuse.
+    let tool = crate::agent::tools::WriteTool::new(None, None, None);
+    let mut ctx = rig::tool::ToolContext::new();
+    let result = tool
+        .call(
+            &mut ctx,
+            crate::agent::tools::WriteArgs {
+                path: link.to_string_lossy().to_string(),
+                content: "pwned".into(),
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(!target.exists(), "write must not follow a dangling symlink");
+}
+
+// --- default bash rules: code-executing / file-writing forms prompt ---
+
+#[test]
+fn default_rules_still_allow_read_only_forms() {
+    let mut checker = make_checker(SecurityMode::Guarded);
+    for cmd in [
+        "find . -name '*.rs'",
+        "rg foo src",
+        "fd foo",
+        "fd -e rs",
+        "sort -n f",
+        "git diff HEAD~1",
+        "git branch",
+        "git branch -a",
+        "git branch --list feature-d",
+        "git tag",
+        "git tag -l",
+        "git remote -v",
+        "git reflog",
+    ] {
+        assert_eq!(checker.check("bash", cmd), CheckResult::Allowed, "{cmd}");
     }
 }

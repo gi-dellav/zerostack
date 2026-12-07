@@ -396,8 +396,9 @@ impl InputEditor {
                 }
                 KeyCode::Char('u') => {
                     if self.cursor > 0 {
-                        let deleted: String = self.buffer.chars().take(self.cursor).collect();
-                        let remaining: String = self.buffer.chars().skip(self.cursor).collect();
+                        // `cursor` is a byte offset: slice by bytes, not chars.
+                        let deleted: String = self.buffer[..self.cursor].to_string();
+                        let remaining: String = self.buffer[self.cursor..].to_string();
                         self.buffer = CompactString::new(&remaining);
                         self.cursor = 0;
                         if !deleted.is_empty() {
@@ -409,9 +410,8 @@ impl InputEditor {
                 }
                 KeyCode::Char('k') => {
                     if self.cursor < self.buffer.len() {
-                        let deleted: String = self.buffer.chars().skip(self.cursor).collect();
-                        let before: String = self.buffer.chars().take(self.cursor).collect();
-                        self.buffer = CompactString::new(&before);
+                        let deleted: String = self.buffer[self.cursor..].to_string();
+                        self.buffer.truncate(self.cursor);
                         if !deleted.is_empty() {
                             self.push_kill(CompactString::new(&deleted));
                         }
@@ -476,11 +476,13 @@ impl InputEditor {
                     if let Some(pos) = self.yank_pos
                         && self.kill_ring.len() > 1
                     {
+                        // `cursor` and `yank_len` are byte counts: remove the
+                        // previously yanked bytes, not that many chars.
                         let start = self.cursor.saturating_sub(self.yank_len);
-                        if start <= self.cursor {
-                            let before: String = self.buffer.chars().take(start).collect();
-                            let after: String = self.buffer.chars().skip(self.cursor).collect();
-                            self.buffer = CompactString::new(format!("{}{}", before, after));
+                        if self.buffer.is_char_boundary(start)
+                            && self.buffer.is_char_boundary(self.cursor)
+                        {
+                            self.buffer.replace_range(start..self.cursor, "");
                             self.cursor = start;
                         }
                         let new_pos = if pos == 0 {

@@ -41,23 +41,47 @@ pub(crate) fn config_path() -> PathBuf {
     data_dir()
 }
 
-/// Write `content` to `path` atomically: write to a temp file in the same
-/// directory, then rename. On POSIX this is atomic; a crash mid-write leaves
-/// the previous version intact.
+/// Write `content` to `path` atomically via [`crate::fs::atomic_write_sync`]:
+/// a uniquely named temp file in the same directory, fsynced, then renamed.
+/// A crash mid-write leaves the previous version intact, and concurrent
+/// writers never share a temp file.
 pub fn atomic_write(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
+    crate::fs::atomic_write_sync(path, content, None)?;
     Ok(())
 }
 
+/// Maximum length of a session id accepted by [`is_valid_session_id`].
+pub const MAX_SESSION_ID_LEN: usize = 128;
+
+/// True when `id` is safe to use as a session file name: 1 to 128 characters,
+/// all ASCII letters, digits, `-` or `_`. Generated ids are UUIDs, which always
+/// pass; anything else (path separators, `..`, empty) is refused so a session
+/// id can never point outside the sessions directory.
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Path of the session file for `id`, refusing ids that are not
+/// [`is_valid_session_id`].
+fn session_path(id: &str) -> anyhow::Result<PathBuf> {
+    if !is_valid_session_id(id) {
+        anyhow::bail!("invalid session id '{}'", id.escape_debug());
+    }
+    Ok(session_dir().join(format!("{id}.json")))
+}
+
+/// True when a session file with this id already exists.
+pub fn session_exists(id: &str) -> bool {
+    session_path(id).map(|p| p.exists()).unwrap_or(false)
+}
+
 pub fn save_session(session: &Session) -> anyhow::Result<()> {
-    let dir = session_dir();
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.json", session.id));
+    let path = session_path(&session.id)?;
+    std::fs::create_dir_all(session_dir())?;
     let json = serde_json::to_string(session)?;
     let json_len = json.len();
     atomic_write(&path, &json)?;
@@ -68,6 +92,17 @@ pub fn save_session(session: &Session) -> anyhow::Result<()> {
         json_len,
     );
     Ok(())
+}
+
+/// Read and parse one session file, refusing a session whose stored `id` is
+/// not [`is_valid_session_id`] (it would later be used as a file name).
+fn read_session_file(path: &std::path::Path) -> anyhow::Result<Session> {
+    let json = std::fs::read_to_string(path)?;
+    let session: Session = serde_json::from_str(&json)?;
+    if !is_valid_session_id(&session.id) {
+        anyhow::bail!("invalid session id '{}'", session.id.escape_debug());
+    }
+    Ok(session)
 }
 
 pub fn save_tool_output(
@@ -107,8 +142,7 @@ fn safe_path_component(value: &str) -> String {
 }
 
 pub fn delete_session(id: &str) -> anyhow::Result<()> {
-    let dir = session_dir();
-    let path = dir.join(format!("{}.json", id));
+    let path = session_path(id)?;
     if path.exists() {
         std::fs::remove_file(&path)?;
         tracing::debug!("session deleted: id={}", id);
@@ -130,8 +164,7 @@ pub fn find_sessions_by_prefix(prefix: &str) -> anyhow::Result<Vec<Session>> {
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "json")
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && let Ok(json) = std::fs::read_to_string(&path)
-            && let Ok(session) = serde_json::from_str::<Session>(&json)
+            && let Ok(session) = read_session_file(&path)
             && (stem.starts_with(prefix) || session.name.to_lowercase().contains(&lower))
         {
             sessions.push(session);
@@ -157,8 +190,7 @@ pub fn find_session_by_name(name: &str) -> anyhow::Result<Option<Session>> {
         let entry = entry?;
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "json")
-            && let Ok(json) = std::fs::read_to_string(&path)
-            && let Ok(session) = serde_json::from_str::<Session>(&json)
+            && let Ok(session) = read_session_file(&path)
             && session.name.to_lowercase() == lower
         {
             return Ok(Some(session));
@@ -186,12 +218,19 @@ pub fn find_recent_sessions(limit: usize) -> anyhow::Result<Vec<Session>> {
     // Sort newest first
     entries.sort_by_key(|b| std::cmp::Reverse(b.0));
 
+    // Parse newest first until `limit` sessions loaded; an unreadable or
+    // unparsable file is skipped (with a warning) rather than counted, so one
+    // corrupt file cannot hide the valid sessions behind it.
     let mut sessions: Vec<Session> = Vec::new();
-    for (_, path) in entries.iter().take(limit) {
-        if let Ok(json) = std::fs::read_to_string(path)
-            && let Ok(session) = serde_json::from_str::<Session>(&json)
-        {
-            sessions.push(session);
+    for (_, path) in &entries {
+        if sessions.len() >= limit {
+            break;
+        }
+        match read_session_file(path) {
+            Ok(session) => sessions.push(session),
+            Err(e) => {
+                tracing::warn!("skipping unreadable session file {}: {e}", path.display());
+            }
         }
     }
     tracing::debug!(
