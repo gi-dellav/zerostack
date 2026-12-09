@@ -13,8 +13,13 @@ permissions:
 # config file's `target.*.rustflags`, so setting it here keeps the runner on
 # the stock linker. setup-rust-toolchain v1 exported `-D warnings` implicitly;
 # v2 no longer does, so the value is pinned here instead of inherited.
+#
+# `-A linker-messages` keeps `-D warnings` from promoting linker chatter to an
+# error: cross-linking aarch64 through `aarch64-linux-gnu-gcc` emits
+# informational GNU ld notes (unused DT entries, RWX LOAD segments) that are not
+# rustc diagnostics. They still print, they just no longer fail the build.
 env:
-  RUSTFLAGS: -D warnings
+  RUSTFLAGS: -D warnings -A linker-messages
 
 concurrency:
   group: release-${{ github.ref }}
