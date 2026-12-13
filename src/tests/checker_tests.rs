@@ -698,6 +698,63 @@ fn standard_allows_pixi_run() {
     ));
 }
 
+#[test]
+fn standard_allows_devtool_chains() {
+    let mut checker = make_checker(SecurityMode::Standard);
+    for cmd in [
+        "make",
+        "make -j8 test",
+        "cargo run",
+        "cargo build --release",
+        "cmake -B build",
+        "gcc -o x x.c",
+        "clang -o x x.c",
+        "python script.py",
+        "python3 -m pytest",
+    ] {
+        assert!(
+            matches!(checker.check("bash", cmd), CheckResult::Allowed),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn standard_allows_readonly_git_but_has_no_git_catch_all() {
+    // With the documented `*: ask` default, only the read-only git rules
+    // match an allow; there is deliberately no `git **` rule.
+    let configs = PermissionConfigs {
+        glob: PermissionConfig {
+            default: Some(Action::Ask),
+            ..PermissionConfig::default()
+        },
+        ..PermissionConfigs::default()
+    };
+    let mut checker = PermissionChecker::new(
+        &configs,
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    for cmd in [
+        "git log --oneline",
+        "git status",
+        "git grep TODO",
+        "git rev-list --count HEAD",
+    ] {
+        assert!(
+            matches!(checker.check("bash", cmd), CheckResult::Allowed),
+            "{cmd}"
+        );
+    }
+    for cmd in ["git commit -m x", "git push", "git checkout -b x"] {
+        assert!(
+            matches!(checker.check("bash", cmd), CheckResult::Ask),
+            "{cmd}"
+        );
+    }
+}
+
 // --- Regex permission rules ---
 
 #[test]

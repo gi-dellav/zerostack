@@ -480,10 +480,9 @@ pub(crate) enum Force {
     Env,
     /// The command writes a file through redirection (or `uniq IN OUT`):
     /// prompts in Guarded mode, is denied in the read-only modes, and in
-    /// Standard mode the written paths are checked like a `write` call
-    /// (in-project allowed, outside the project asks, write deny rules apply).
+    /// Standard mode only the `write` deny rules on the written paths apply.
     Write,
-    /// An allow becomes a prompt, except in Yolo mode.
+    /// An allow becomes a prompt, except in Standard and Yolo modes.
     Ask,
     /// An allow becomes a prompt in every mode, Yolo included: the command
     /// runs with raised privileges (`sudo`, `doas`).
@@ -877,12 +876,12 @@ fn writes_output_operand(key: &str) -> Option<String> {
 
 /// Applies a segment's forced prompt to the checker's verdict. Deny always
 /// stands; an explicit Ask stays Ask. For an allow:
-/// - `Force::Env` prompts only in Guarded mode;
-/// - `Force::Write` prompts in Guarded mode and is denied in the read-only
-///   modes; Standard and Yolo keep the allow (Standard then checks the
-///   written paths, see `check_perm_bash`);
-/// - `Force::Ask` prompts, except in Yolo mode, and is denied in the
-///   read-only modes;
+/// - Standard and Yolo trust environment assignments, substitutions and
+///   redirection, and keep the allow (see `decide_bash_check` for the `write`
+///   deny rules that still bound a redirection target);
+/// - Guarded promotes every one of them to a prompt;
+/// - the read-only modes deny substitutions, redirections and wrapped
+///   commands, but tolerate environment assignments;
 /// - `Force::Privileged` prompts in every mode, Yolo included.
 pub(crate) fn apply_forced_ask(
     result: CheckResult,
@@ -894,15 +893,8 @@ pub(crate) fn apply_forced_ask(
     }
     match result {
         CheckResult::Allowed | CheckResult::AllowedWithCoaching(_) => match mode {
-            // Standard and Yolo trust environment assignments and leave
-            // redirection targets to the path check in `check_perm_bash`.
-            SecurityMode::Standard | SecurityMode::Yolo
-                if matches!(force, Force::Env | Force::Write) =>
-            {
-                result
-            }
+            SecurityMode::Standard | SecurityMode::Yolo if force != Force::Privileged => result,
             SecurityMode::ReadOnly | SecurityMode::PlanWrite if force == Force::Env => result,
-            SecurityMode::Yolo if force == Force::Ask => result,
             SecurityMode::ReadOnly | SecurityMode::PlanWrite => CheckResult::Denied(
                 "command substitution, output redirection or a wrapped command is not allowed in this mode"
                     .to_string(),
@@ -915,9 +907,10 @@ pub(crate) fn apply_forced_ask(
 
 /// The verdict for one bash segment: the bash rules, then the segment's
 /// forced prompt (see [`apply_forced_ask`]), then, in Standard mode, the
-/// files it writes through redirection get the same policy as a `write`
-/// call: write deny rules apply, and a target outside the project (or one
-/// that cannot be known statically) asks.
+/// files it writes through redirection are checked for `write` deny rules.
+/// Standard trusts redirection itself, so neither an out-of-project target
+/// nor one that cannot be known statically is a reason to ask — but a denied
+/// target still stops the command.
 pub(crate) fn decide_bash_check(
     checker: &mut crate::permission::checker::PermissionChecker,
     key: &str,
@@ -935,19 +928,12 @@ pub(crate) fn decide_bash_check(
     {
         return result;
     }
-    let mut combined = result;
-    for target in write_targets {
-        let verdict = match target {
-            Some(path) => checker.check_path("write", path),
-            None => CheckResult::Ask,
-        };
-        match verdict {
-            CheckResult::Denied(_) => return verdict,
-            CheckResult::Ask => combined = CheckResult::Ask,
-            _ => {}
+    for path in write_targets.iter().flatten() {
+        if let verdict @ CheckResult::Denied(_) = checker.check_path("write", path) {
+            return verdict;
         }
     }
-    combined
+    result
 }
 
 /// The error returned when a bash call exceeds its timeout.

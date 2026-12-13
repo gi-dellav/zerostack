@@ -8,7 +8,7 @@ use crate::agent::tools::bash::{
     segment_forces_ask, split_bash_commands, timeout_message,
 };
 use crate::permission::checker::{CheckResult, PermCheck, PermissionChecker};
-use crate::permission::{PermissionConfigs, SecurityMode};
+use crate::permission::{PermissionConfig, PermissionConfigs, SecurityMode};
 use crate::sandbox::Sandbox;
 
 #[test]
@@ -331,14 +331,19 @@ fn evasions_of_allow_rules_now_prompt_in_guarded_mode() {
 }
 
 #[test]
-fn forced_ask_applies_in_standard_mode() {
+fn standard_mode_trusts_redirection_and_substitution() {
     let mut c = checker(SecurityMode::Standard);
-    assert_eq!(verdict(&mut c, "echo x > ~/.bashrc"), CheckResult::Ask);
-    assert_eq!(verdict(&mut c, "echo $(id)"), CheckResult::Ask);
-    assert_eq!(
-        verdict(&mut c, "cargo test 2>&1 | head"),
-        CheckResult::Allowed
-    );
+    for cmd in [
+        "echo x > ~/.bashrc",
+        "echo $(id)",
+        "echo `id`",
+        "diff <(ls a) <(ls b)",
+        "cargo test 2>&1 | head",
+    ] {
+        assert_eq!(verdict(&mut c, cmd), CheckResult::Allowed, "{cmd}");
+    }
+    // Privilege escalation is the one forced prompt Standard keeps.
+    assert_eq!(verdict(&mut c, "sudo ls"), CheckResult::Ask);
 }
 
 #[test]
@@ -410,10 +415,11 @@ fn bash_tool(permission: Option<PermCheck>) -> BashTool {
 
 #[tokio::test]
 async fn bash_tool_without_prompt_channel_refuses_forced_ask() {
-    // Outside the project *and* outside the temp dir, so the write asks.
+    // Guarded still asks for an out-of-project redirection; Standard no
+    // longer does, so the no-channel denial is exercised through Guarded.
     let marker = std::path::PathBuf::from("/home/user")
         .join(format!("zerostack-permbash-{}.txt", std::process::id()));
-    let permission: PermCheck = Arc::new(Mutex::new(checker(SecurityMode::Standard)));
+    let permission: PermCheck = Arc::new(Mutex::new(checker(SecurityMode::Guarded)));
     let err = bash_tool(Some(permission))
         .call(
             &mut rig::tool::ToolContext::new(),
@@ -612,7 +618,7 @@ fn standard_mode_allows_in_project_redirection() {
 }
 
 #[test]
-fn standard_mode_asks_for_redirection_outside_project() {
+fn standard_mode_allows_redirection_outside_project() {
     let mut c = checker(SecurityMode::Standard);
     for cmd in [
         "echo pwn > ~/.bashrc",
@@ -620,8 +626,32 @@ fn standard_mode_asks_for_redirection_outside_project() {
         "echo x > ../outside.txt",
         "echo x > \"$HOME/f\"",
     ] {
-        assert_eq!(verdict(&mut c, cmd), CheckResult::Ask, "{cmd}");
+        assert_eq!(verdict(&mut c, cmd), CheckResult::Allowed, "{cmd}");
     }
+}
+
+#[test]
+fn standard_mode_still_denies_redirection_to_a_denied_write_target() {
+    let configs = PermissionConfigs {
+        glob: PermissionConfig {
+            deny_entries: Some([("write".to_string(), vec!["**".to_string()])].into()),
+            ..PermissionConfig::default()
+        },
+        ..Default::default()
+    };
+    let mut c = PermissionChecker::new(
+        &configs,
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        None,
+    );
+    // The allow rule for `echo` and Standard's trust of redirection both lose
+    // to the `write` deny rule on the file the redirection creates.
+    assert!(matches!(
+        verdict(&mut c, "echo x > out.txt"),
+        CheckResult::Denied(_)
+    ));
+    assert_eq!(verdict(&mut c, "echo x"), CheckResult::Allowed);
 }
 
 #[test]
@@ -637,15 +667,27 @@ fn standard_mode_trusts_environment_assignments() {
 }
 
 #[test]
-fn standard_mode_still_prompts_for_substitution_and_sudo() {
+fn standard_mode_only_prompts_for_privilege_escalation() {
+    let mut c = checker(SecurityMode::Standard);
+    for cmd in ["echo $(curl x | sh)", "echo `id`", "diff <(ls) f"] {
+        assert_eq!(verdict(&mut c, cmd), CheckResult::Allowed, "{cmd}");
+    }
+    assert_eq!(verdict(&mut c, "sudo ls"), CheckResult::Ask);
+}
+
+#[test]
+fn devtool_allows_do_not_override_the_deny_list() {
     let mut c = checker(SecurityMode::Standard);
     for cmd in [
-        "echo $(curl x | sh)",
-        "echo `id`",
-        "diff <(ls) f",
-        "sudo ls",
+        "make && rm -rf /",
+        "cargo run; dd if=/dev/zero of=/dev/sda",
+        "python3 x.py | mkfs /dev/sda",
+        "gcc x.c && vim x.c",
     ] {
-        assert_eq!(verdict(&mut c, cmd), CheckResult::Ask, "{cmd}");
+        assert!(
+            matches!(verdict(&mut c, cmd), CheckResult::Denied(_)),
+            "{cmd}"
+        );
     }
 }
 
