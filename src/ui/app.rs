@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::builder::AgentBuild;
 use crate::config;
+use crate::config::types::ReasoningLevel;
 use crate::event::{AgentEvent, BtwEvent, UserEvent};
 #[cfg(feature = "mcp")]
 use crate::extras::mcp::McpClientManager;
@@ -212,12 +213,14 @@ impl<'a> App<'a> {
         let chain = ChainState::default();
         let slash = SlashState {
             show_reasoning: ui.cfg.resolve_show_reasoning(),
-            reasoning_enabled: true,
+            reasoning: ui.cfg.resolve_reasoning(),
             todo_tools_enabled: false,
         };
-        ui.session.reasoning_enabled = slash.reasoning_enabled;
-        ui.session.overhead_tokens =
-            crate::agent::builder::estimate_overhead(ui.context, slash.reasoning_enabled);
+        ui.session.reasoning = slash.reasoning;
+        ui.session.overhead_tokens = crate::agent::builder::estimate_overhead(
+            ui.context,
+            ReasoningLevel::is_active(slash.reasoning),
+        );
 
         let tui_start = std::time::Instant::now();
         render_session(&mut renderer, ui.session, ui.cli, ui.cfg, ui.context)?;
@@ -335,7 +338,7 @@ impl<'a> App<'a> {
                                 ensure_mcp_manager(&mut ui.mcp_manager, ui.cfg).await;
                                 run.agent = Some(
                                     ui.agent_build_ctx()
-                                        .rebuild_agent(&ui.session.model, slash.reasoning_enabled)
+                                        .rebuild_agent(&ui.session.model, slash.reasoning)
                                         .await,
                                 );
                                 if let Err(e) = render_session(
@@ -367,7 +370,7 @@ impl<'a> App<'a> {
             }
             renderer.write_line("", Color::White)?;
 
-            event_handler::ensure_agent(&mut run.agent, &mut ui, slash.reasoning_enabled).await;
+            event_handler::ensure_agent(&mut run.agent, &mut ui, slash.reasoning).await;
             let history = crate::agent::runner::convert_history(ui.session);
             let runner = run
                 .agent
@@ -412,7 +415,7 @@ impl<'a> App<'a> {
             let permission_clone = ui.permission.clone();
             let ask_tx_clone = ui.ask_tx.clone();
             let sandbox_clone = ui.sandbox.clone();
-            let reasoning_enabled = slash.reasoning_enabled;
+            let reasoning = slash.reasoning;
             tracing::debug!("startup: spawning background agent prebuild");
             tokio::spawn(async move {
                 #[cfg(feature = "mcp")]
@@ -437,7 +440,7 @@ impl<'a> App<'a> {
                     #[cfg(feature = "mcp")]
                     mcp_manager: mcp.as_ref(),
                 }
-                .rebuild_agent(&session_model, reasoning_enabled)
+                .rebuild_agent(&session_model, reasoning)
                 .await;
 
                 #[cfg(feature = "mcp")]
@@ -500,7 +503,7 @@ impl<'a> App<'a> {
     /// step at a time and assert on state in between.
     pub(crate) async fn step(&mut self) -> anyhow::Result<ControlFlow<(), ()>> {
         {
-            self.ui.session.reasoning_enabled = self.slash.reasoning_enabled;
+            self.ui.session.reasoning = self.slash.reasoning;
 
             tokio::select! {
                 Some(ev) = self.user_rx.recv() => {
@@ -1321,12 +1324,7 @@ impl<'a> App<'a> {
     }
 
     async fn ensure_agent(&mut self) {
-        event_handler::ensure_agent(
-            &mut self.run.agent,
-            &mut self.ui,
-            self.slash.reasoning_enabled,
-        )
-        .await;
+        event_handler::ensure_agent(&mut self.run.agent, &mut self.ui, self.slash.reasoning).await;
     }
 
     async fn run_chain_transition(
@@ -1345,7 +1343,7 @@ impl<'a> App<'a> {
             next_name,
             &mut self.ui,
             &mut self.run.agent,
-            self.slash.reasoning_enabled,
+            self.slash.reasoning,
             &mut self.renderer,
         )
         .await;
@@ -1404,7 +1402,7 @@ impl<'a> App<'a> {
                     prompt_name,
                     &mut self.ui,
                     &mut self.run.agent,
-                    self.slash.reasoning_enabled,
+                    self.slash.reasoning,
                     &mut self.renderer,
                 )
                 .await;
@@ -1430,7 +1428,7 @@ impl<'a> App<'a> {
                 prompt_name,
                 &mut self.ui,
                 &mut self.run.agent,
-                self.slash.reasoning_enabled,
+                self.slash.reasoning,
                 &mut self.renderer,
             )
             .await;
@@ -1519,7 +1517,8 @@ impl<'a> App<'a> {
                 permission: self.ui.permission.clone(),
                 ask_tx: self.ui.ask_tx.clone(),
                 sandbox: self.ui.sandbox.clone(),
-                reasoning_enabled: self.slash.reasoning_enabled,
+                reasoning_enabled: ReasoningLevel::is_active(self.slash.reasoning),
+                reasoning: self.slash.reasoning,
                 temperature,
                 extra_body,
                 #[cfg(feature = "mcp")]
@@ -1593,7 +1592,7 @@ impl<'a> App<'a> {
                             &mut self.run.agent,
                             &mut self.renderer,
                             &mut self.ui,
-                            self.slash.reasoning_enabled,
+                            self.slash.reasoning,
                         )
                         .await;
                         if let Err(e) = compress_result {
@@ -1817,7 +1816,7 @@ impl<'a> App<'a> {
                         let new_agent = self
                             .ui
                             .agent_build_ctx()
-                            .rebuild_agent(&self.ui.session.model, self.slash.reasoning_enabled)
+                            .rebuild_agent(&self.ui.session.model, self.slash.reasoning)
                             .await;
                         self.run.agent = Some(new_agent);
                         render_session(
@@ -2062,7 +2061,7 @@ impl<'a> App<'a> {
                         let new_agent = self
                             .ui
                             .agent_build_ctx()
-                            .rebuild_agent(&self.ui.session.model, self.slash.reasoning_enabled)
+                            .rebuild_agent(&self.ui.session.model, self.slash.reasoning)
                             .await;
                         self.run.agent = Some(new_agent);
                         self.renderer.write_line(

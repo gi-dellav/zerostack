@@ -526,8 +526,8 @@ pub(crate) async fn spawn_merge_agent(
     );
     ui.session.add_message(MessageRole::User, &prompt);
     let history = crate::agent::runner::convert_history(ui.session);
-    let reasoning_enabled = ui.session.reasoning_enabled;
-    ensure_agent(&mut run.agent, ui, reasoning_enabled).await;
+    let reasoning = ui.session.reasoning;
+    ensure_agent(&mut run.agent, ui, reasoning).await;
     let runner = run
         .agent
         .as_ref()
@@ -613,7 +613,7 @@ pub(crate) async fn start_main_run(
     #[cfg(not(feature = "mcp"))]
     resolve_prebuild(&mut run.agent, prebuild_rx).await;
 
-    ensure_agent(&mut run.agent, ui, slash.reasoning_enabled).await;
+    ensure_agent(&mut run.agent, ui, slash.reasoning).await;
     let history = crate::agent::runner::convert_history(ui.session);
     // The attachments of this turn travel with the prompt, and are recorded
     // on the user message so later turns still see them.
@@ -747,21 +747,14 @@ pub(crate) async fn mid_turn_compact_and_respawn(
     )?;
 
     // 3. Compact the session (no-op if its text history is under the limit).
-    let compress_result = handle_compress(
-        None,
-        true,
-        &mut run.agent,
-        renderer,
-        ui,
-        slash.reasoning_enabled,
-    )
-    .await;
+    let compress_result =
+        handle_compress(None, true, &mut run.agent, renderer, ui, slash.reasoning).await;
     if let Err(e) = compress_result {
         renderer.write_line(&format!("mid-turn compact error: {}", e), C_ERROR)?;
     }
 
     // 4. Respawn on the compacted history with the continuation prompt.
-    ensure_agent(&mut run.agent, ui, slash.reasoning_enabled).await;
+    ensure_agent(&mut run.agent, ui, slash.reasoning).await;
     let history = crate::agent::runner::convert_history(ui.session);
     let runner = run
         .agent

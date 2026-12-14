@@ -4,6 +4,7 @@ use crate::agent::builder::AgentBuild;
 use crate::agent::runner::MidTurnStop;
 use crate::agent::tools;
 use crate::cli::Cli;
+use crate::config::types::ReasoningLevel;
 use crate::config::{self, Config};
 use crate::context::{self, ContextFiles};
 use crate::extras::status_signals::StatusSignals;
@@ -1007,7 +1008,8 @@ impl Startup {
                     // denial rather than block forever. See `handle_ask_inner`.
                     ask_tx: None,
                     sandbox: self.sandbox.clone(),
-                    reasoning_enabled: true,
+                    reasoning_enabled: ReasoningLevel::is_active(self.cfg.resolve_reasoning()),
+                    reasoning: self.cfg.resolve_reasoning(),
                     temperature,
                     extra_body,
                     #[cfg(feature = "mcp")]
@@ -1156,7 +1158,8 @@ impl Startup {
                 // matching note in `dispatch_print`.
                 ask_tx: None,
                 sandbox: self.sandbox.clone(),
-                reasoning_enabled: true,
+                reasoning_enabled: ReasoningLevel::is_active(self.cfg.resolve_reasoning()),
+                reasoning: self.cfg.resolve_reasoning(),
                 temperature,
                 extra_body,
                 #[cfg(feature = "mcp")]

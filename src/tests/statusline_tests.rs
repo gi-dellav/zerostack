@@ -286,19 +286,20 @@ fn provider_model_short_message_count() {
 }
 
 #[test]
-fn reasoning_shows_only_when_enabled() {
+fn reasoning_segment_follows_level() {
+    use crate::config::types::ReasoningLevel;
     let spec = StatusLineConfig {
         lines: vec![StatusLineLine {
             segments: vec![seg("reasoning")],
         }],
     };
     let mut session = Session::new("openrouter", "m", 1000, "");
-    assert!(line_text(&statusline::build_lines(&spec, &session, &ctx())[0]).is_empty());
-    session.reasoning_enabled = true;
-    assert_eq!(
-        line_text(&statusline::build_lines(&spec, &session, &ctx())[0]),
-        "reasoning"
-    );
+    let text = |s: &Session| line_text(&statusline::build_lines(&spec, s, &ctx())[0]);
+    assert_eq!(text(&session), "reasoning");
+    session.reasoning = Some(ReasoningLevel::High);
+    assert_eq!(text(&session), "reasoning:high");
+    session.reasoning = Some(ReasoningLevel::Off);
+    assert!(text(&session).is_empty());
 }
 
 fn first_fg(spans: &[StatusSpan]) -> Option<crossterm::style::Color> {

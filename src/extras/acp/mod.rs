@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, oneshot};
 
 use crate::cli::Cli;
 use crate::config::Config;
+use crate::config::types::ReasoningLevel;
 use crate::context::ContextFiles;
 use crate::event::AgentEvent;
 use crate::permission::SecurityMode;
@@ -1066,6 +1067,8 @@ async fn run_prompt(
     let turn_cli = effective_acp_cli(&state.cli, &state.cfg, &mcp_tool_titles);
     #[cfg(not(feature = "mcp"))]
     let turn_cli = state.cli.clone();
+    // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
+    let reasoning = state.cfg.resolve_reasoning();
     let agent = crate::provider::build_agent(
         model,
         crate::agent::builder::AgentBuild {
@@ -1075,7 +1078,8 @@ async fn run_prompt(
             permission,
             ask_tx,
             sandbox,
-            reasoning_enabled: false,
+            reasoning_enabled: matches!(reasoning, Some(level) if level != ReasoningLevel::Off),
+            reasoning,
             temperature,
             extra_body,
             #[cfg(feature = "mcp")]

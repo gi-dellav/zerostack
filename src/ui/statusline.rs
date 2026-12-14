@@ -242,7 +242,11 @@ fn resolve_item(
             .or_else(|_| std::env::var("USERNAME"))
             .ok()
             .filter(|u| !u.is_empty()),
-        "reasoning" => session.reasoning_enabled.then(|| "reasoning".to_string()),
+        "reasoning" => match session.reasoning {
+            None => Some("reasoning".to_string()),
+            Some(crate::config::types::ReasoningLevel::Off) => None,
+            Some(level) => Some(format!("reasoning:{level}")),
+        },
         "tokens_input" => (session.total_input_tokens > 0 || always)
             .then(|| fmt_tokens(session.total_input_tokens)),
         "tokens_output" => (session.total_output_tokens > 0 || always)

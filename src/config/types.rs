@@ -130,6 +130,95 @@ impl std::str::FromStr for EditSystem {
     }
 }
 
+/// Reasoning level sent to the provider (`reasoning` config key,
+/// `/reasoning <level>`). Unset (`None` at the use sites) sends nothing, so the
+/// provider default applies; `Off` explicitly asks the model not to reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningLevel {
+    pub const NAMES: &'static str = "off, minimal, low, medium, high, xhigh, max";
+
+    /// rig's provider-neutral reasoning option for this level.
+    pub fn to_rig(self) -> rig::completion::Reasoning {
+        use rig::completion::{Effort, Reasoning};
+        match self {
+            ReasoningLevel::Off => Reasoning::Off,
+            ReasoningLevel::Minimal => Effort::Minimal.into(),
+            ReasoningLevel::Low => Effort::Low.into(),
+            ReasoningLevel::Medium => Effort::Medium.into(),
+            ReasoningLevel::High => Effort::High.into(),
+            ReasoningLevel::XHigh => Effort::XHigh.into(),
+            ReasoningLevel::Max => Effort::Max.into(),
+        }
+    }
+
+    /// Whether reasoning counts as on for the preamble and `show_reasoning`.
+    /// Unset keeps the pre-level default (on); only an explicit `off` is off.
+    pub fn is_active(level: Option<Self>) -> bool {
+        level != Some(ReasoningLevel::Off)
+    }
+
+    /// Bare `/reasoning`: unset or off goes to medium, any level goes to off.
+    pub fn toggled(level: Option<Self>) -> Self {
+        match level {
+            None | Some(ReasoningLevel::Off) => ReasoningLevel::Medium,
+            Some(_) => ReasoningLevel::Off,
+        }
+    }
+
+    /// The level `/reasoning [arg]` selects from `current`: the named level,
+    /// or [`Self::toggled`] when no argument is given.
+    pub fn from_arg(arg: Option<&str>, current: Option<Self>) -> Result<Self, String> {
+        match arg {
+            Some(word) => word.parse(),
+            None => Ok(Self::toggled(current)),
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ReasoningLevel::Off => "off",
+            ReasoningLevel::Minimal => "minimal",
+            ReasoningLevel::Low => "low",
+            ReasoningLevel::Medium => "medium",
+            ReasoningLevel::High => "high",
+            ReasoningLevel::XHigh => "xhigh",
+            ReasoningLevel::Max => "max",
+        })
+    }
+}
+
+impl std::str::FromStr for ReasoningLevel {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" => Ok(ReasoningLevel::Off),
+            "minimal" => Ok(ReasoningLevel::Minimal),
+            "low" => Ok(ReasoningLevel::Low),
+            "medium" => Ok(ReasoningLevel::Medium),
+            "high" => Ok(ReasoningLevel::High),
+            "xhigh" => Ok(ReasoningLevel::XHigh),
+            "max" => Ok(ReasoningLevel::Max),
+            _ => Err(format!(
+                "unknown reasoning level '{s}' (valid: {})",
+                Self::NAMES
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SchemeType {

@@ -76,7 +76,7 @@ pub fn handle(_parts: &[&str], ctx: &mut SlashCtx<'_>) {
     }
     write_result(
         ctx.renderer,
-        "  /reasoning             toggle LLM reasoning ability",
+        "  /reasoning [level]     reasoning level off|minimal|low|medium|high|xhigh|max (bare: toggle)",
     );
     write_result(
         ctx.renderer,

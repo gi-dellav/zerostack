@@ -4,6 +4,7 @@ use crossterm::style::Color;
 use crate::agent::tools::todo::TODO_LIST;
 use crate::cli::Cli;
 use crate::config::ResolvedShowToolDetails;
+use crate::config::types::ReasoningLevel;
 use crate::event::AgentEvent;
 use crate::provider::AnyAgent;
 use crate::session::storage::save_session;
@@ -25,7 +26,7 @@ use super::{C_ERROR, C_TOOL};
 pub async fn ensure_agent(
     agent: &mut Option<AnyAgent>,
     ui: &mut UiContext<'_>,
-    reasoning_enabled: bool,
+    reasoning: Option<ReasoningLevel>,
 ) {
     if agent.is_some() {
         return;
@@ -34,13 +35,13 @@ pub async fn ensure_agent(
     crate::ui::ensure_mcp_manager(&mut ui.mcp_manager, ui.cfg).await;
     *agent = Some(
         ui.agent_build_ctx()
-            .rebuild_agent(&ui.session.model, reasoning_enabled)
+            .rebuild_agent(&ui.session.model, reasoning)
             .await,
     );
     // Keep the pre-calibration context estimate in sync with the preamble we
     // just built (system prompt + tools + context files).
     ui.session.overhead_tokens =
-        crate::agent::builder::estimate_overhead(ui.context, reasoning_enabled);
+        crate::agent::builder::estimate_overhead(ui.context, ReasoningLevel::is_active(reasoning));
 }
 
 pub async fn handle_agent_event(
@@ -451,7 +452,15 @@ async fn handle_agent_done(
         && ui.session.needs_compaction(reserve)
         && !ui.cli.no_session
     {
-        let compress_result = handle_compress(None, true, &mut run.agent, renderer, ui, true).await;
+        let compress_result = handle_compress(
+            None,
+            true,
+            &mut run.agent,
+            renderer,
+            ui,
+            ui.session.reasoning,
+        )
+        .await;
         if let Err(e) = compress_result {
             renderer.write_line(&format!("auto-compact error: {}", e), C_ERROR)?;
         }
@@ -541,7 +550,7 @@ async fn handle_agent_done(
             let prompt = ls.build_prompt();
             run.agent = Some(
                 ui.agent_build_ctx()
-                    .rebuild_agent(&ui.session.model, true)
+                    .rebuild_agent(&ui.session.model, ui.session.reasoning)
                     .await,
             );
             let runner = run
@@ -583,7 +592,7 @@ async fn handle_agent_done(
                 apply_current_prompt_mode(ui.context, &ui.permission);
                 run.agent = Some(
                     ui.agent_build_ctx()
-                        .rebuild_agent(&ui.session.model, true)
+                        .rebuild_agent(&ui.session.model, ui.session.reasoning)
                         .await,
                 );
                 crate::ui::events::render_session(

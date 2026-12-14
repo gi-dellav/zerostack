@@ -11,6 +11,7 @@ use crate::agent::prompt::{SYSTEM_PROMPT, TODO_TOOLS_PROMPT};
 use crate::agent::tools;
 use crate::cli::Cli;
 use crate::config::Config;
+use crate::config::types::ReasoningLevel;
 use crate::context::ContextFiles;
 #[cfg(feature = "mcp")]
 use crate::extras::mcp::McpClientManager;
@@ -244,6 +245,20 @@ pub(crate) fn filter_tools_by_allowlist(
     filtered
 }
 
+/// Attach the reasoning level as rig's provider-neutral generation option.
+/// `None` leaves the request untouched. A set level always uses
+/// `OnUnsupported::Ignore`, so a model or gateway that cannot take it drops
+/// the field instead of failing the request. A `reasoning_effort` in the
+/// user's `extra_body` (sent as `additional_params`) still wins on the wire.
+pub fn with_reasoning(builder: AgentBuilder, reasoning: Option<ReasoningLevel>) -> AgentBuilder {
+    match reasoning {
+        Some(level) => builder
+            .reasoning(level.to_rig())
+            .on_unsupported(rig::completion::OnUnsupported::Ignore),
+        None => builder,
+    }
+}
+
 /// Bundled arguments for [`build_agent_inner`] and [`build_btw_agent_inner`].
 /// Grouping them lets the provider dispatch in `provider::build_agent` wrap
 /// each model variant without repeating an eleven-argument call per match arm.
@@ -254,7 +269,11 @@ pub struct AgentBuild<'a> {
     pub permission: Option<PermCheck>,
     pub ask_tx: Option<AskSender>,
     pub sandbox: Sandbox,
+    /// Picks the preamble's reasoning sentence only; nothing on the wire.
     pub reasoning_enabled: bool,
+    /// Reasoning level sent to the provider; `None` sends nothing (provider
+    /// default). See [`with_reasoning`].
+    pub reasoning: Option<ReasoningLevel>,
     pub temperature: Option<f64>,
     /// Provider-specific extra body params (e.g. OpenRouter `provider.order` to
     /// pin Claude to the Anthropic direct route so `cache_control` is honored).
@@ -273,6 +292,7 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
         ask_tx,
         sandbox,
         reasoning_enabled,
+        reasoning,
         temperature,
         extra_body: additional_params,
         #[cfg(feature = "mcp")]
@@ -321,6 +341,8 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
     if let Some(temp) = temperature {
         builder = builder.temperature(temp);
     }
+
+    builder = with_reasoning(builder, reasoning);
 
     if cli.resolve_no_tools(cfg) {
         return builder.build();
