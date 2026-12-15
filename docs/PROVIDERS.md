@@ -35,6 +35,7 @@ zerostack --provider openai --model gpt-4o
 ## Provider Recipes
 
 - [API Route](providers/ApiRoute.md)
+- [Atlara](providers/Atlara.md)
 - [Cheaper Inference](providers/CheaperInference.md)
 - [HopBase](providers/HopBase.md)
 - [MiniMax](providers/Minimax.md)
