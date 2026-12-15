@@ -40,8 +40,9 @@ All slash commands are available from the TUI input prompt.
 | `/provider <name>` | Switch to a different provider. |
 | `/model` | Show the current model. |
 | `/model <name>` | Switch to a different model. |
-| `/models` | List all quick models defined in config. |
-| `/models <name>` | Switch to a named quick model. |
+| `/models` | List the quick models defined in config and the models available from the current provider. |
+| `/models <name>` | Switch to a named quick model, or to a model id of the current provider. |
+| `/models refresh` | Fetch the current provider's model list again (for `chatgpt`, the models the signed-in account can use). |
 | `/models-add <name> <provider> <model>` | Save a new quick model to the config file. |
 
 ## Context Files

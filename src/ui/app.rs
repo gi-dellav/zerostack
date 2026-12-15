@@ -192,6 +192,7 @@ impl<'a> App<'a> {
             let mut providers: Vec<String> = [
                 "anthropic",
                 "openai",
+                "chatgpt",
                 "gemini",
                 "openrouter",
                 "ollama",
