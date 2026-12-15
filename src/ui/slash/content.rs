@@ -48,7 +48,7 @@ async fn handle_prompt(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result
             ctx.session.model = default_model;
             if provider_changed {
                 if let Err(e) = ctx
-                    .rebuild_agent_with_client(&default_provider, *ctx.reasoning_enabled)
+                    .rebuild_agent_with_client(&default_provider, *ctx.reasoning)
                     .await
                 {
                     write_error(ctx.renderer, format!("failed to revert provider: {}", e));

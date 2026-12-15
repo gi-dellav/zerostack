@@ -38,6 +38,7 @@ use smallvec::SmallVec;
 use crate::agent::builder::AgentBuild;
 use crate::agent::runner::{self, AgentRunner};
 use crate::cli::Cli;
+use crate::config::types::ReasoningLevel;
 use crate::config::{self, Config};
 use crate::context::ContextFiles;
 use crate::event::AgentEvent;
@@ -111,7 +112,7 @@ pub struct Engine {
     sandbox: Sandbox,
     /// Mirrors `SlashState`: toggles owned by slash commands.
     show_reasoning: bool,
-    reasoning_enabled: bool,
+    reasoning: Option<ReasoningLevel>,
     /// Scratch for one in-flight turn: pending tool-call ids (rig
     /// `internal_call_id` → session call id), streamed text, turn trace.
     pending_tool_calls: Vec<(CompactString, u64)>,
@@ -134,6 +135,7 @@ impl Engine {
         sandbox: Sandbox,
     ) -> Self {
         let show_reasoning = cfg.resolve_show_reasoning();
+        let reasoning = cfg.resolve_reasoning();
         Self {
             cli,
             cfg,
@@ -144,7 +146,7 @@ impl Engine {
             permission,
             sandbox,
             show_reasoning,
-            reasoning_enabled: true,
+            reasoning,
             pending_tool_calls: Vec::new(),
             response_buf: String::new(),
             turn_trace: Vec::new(),
@@ -490,7 +492,8 @@ impl Engine {
                 // must fail closed (same as `dispatch_print`'s `None`).
                 ask_tx: None,
                 sandbox: self.sandbox.clone(),
-                reasoning_enabled: self.reasoning_enabled,
+                reasoning_enabled: ReasoningLevel::is_active(self.reasoning),
+                reasoning: self.reasoning,
                 temperature,
                 extra_body,
                 #[cfg(feature = "mcp")]
@@ -498,8 +501,10 @@ impl Engine {
             },
         )
         .await;
-        self.session.overhead_tokens =
-            crate::agent::builder::estimate_overhead(&self.context, self.reasoning_enabled);
+        self.session.overhead_tokens = crate::agent::builder::estimate_overhead(
+            &self.context,
+            ReasoningLevel::is_active(self.reasoning),
+        );
         self.agent = Some(agent);
     }
 
@@ -542,7 +547,8 @@ impl Engine {
                 permission: permission.clone(),
                 ask_tx: None,
                 sandbox: sandbox.clone(),
-                reasoning_enabled: self.reasoning_enabled,
+                reasoning_enabled: ReasoningLevel::is_active(self.reasoning),
+                reasoning: self.reasoning,
                 temperature,
                 extra_body,
                 #[cfg(feature = "mcp")]
@@ -752,7 +758,8 @@ impl Engine {
                 permission: self.permission.clone(),
                 ask_tx: None,
                 sandbox: self.sandbox.clone(),
-                reasoning_enabled: self.reasoning_enabled,
+                reasoning_enabled: ReasoningLevel::is_active(self.reasoning),
+                reasoning: self.reasoning,
                 temperature,
                 extra_body,
                 #[cfg(feature = "mcp")]
@@ -1376,14 +1383,18 @@ impl Engine {
     ) -> anyhow::Result<SlashFlow> {
         match parts[0] {
             "/reasoning" | "/thinking" => {
-                self.reasoning_enabled = !self.reasoning_enabled;
-                self.show_reasoning = self.reasoning_enabled;
+                let level = match ReasoningLevel::from_arg(parts.get(1).copied(), self.reasoning) {
+                    Ok(level) => level,
+                    Err(e) => {
+                        sink.write_error(e);
+                        return Ok(SlashFlow::Done);
+                    }
+                };
+                self.reasoning = Some(level);
+                self.show_reasoning = ReasoningLevel::is_active(self.reasoning);
                 let model_id = self.session.model.to_string();
                 self.rebuild_agent(&model_id).await;
-                sink.write_ok(format!(
-                    "reasoning: {}",
-                    if self.reasoning_enabled { "on" } else { "off" }
-                ));
+                sink.write_ok(format!("reasoning: {level}"));
                 Ok(SlashFlow::Done)
             }
             "/mode" => {

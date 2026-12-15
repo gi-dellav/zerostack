@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use crate::agent::builder::AgentBuild;
 use crate::cli::Cli;
 use crate::config::Config;
+use crate::config::types::ReasoningLevel;
 use crate::context::ContextFiles;
 use crate::event::AgentEvent;
 #[cfg(feature = "mcp")]
@@ -104,7 +105,11 @@ pub(crate) struct AgentBuildCtx<'a> {
 impl AgentBuildCtx<'_> {
     /// Build the main agent for `model_id` (usually `session.model`; model
     /// switches pass the not-yet-committed new id).
-    pub(crate) async fn rebuild_agent(&self, model_id: &str, reasoning_enabled: bool) -> AnyAgent {
+    pub(crate) async fn rebuild_agent(
+        &self,
+        model_id: &str,
+        reasoning: Option<ReasoningLevel>,
+    ) -> AnyAgent {
         let model = self.client.completion_model(model_id.to_string());
         let temperature = crate::config::resolve_temperature(self.cli, self.cfg, model_id);
         let extra_body = crate::config::resolve_extra_body(self.cfg, model_id);
@@ -117,7 +122,8 @@ impl AgentBuildCtx<'_> {
                 permission: self.permission.clone(),
                 ask_tx: self.ask_tx.clone(),
                 sandbox: self.sandbox.clone(),
-                reasoning_enabled,
+                reasoning_enabled: ReasoningLevel::is_active(reasoning),
+                reasoning,
                 temperature,
                 extra_body,
                 #[cfg(feature = "mcp")]
@@ -216,7 +222,7 @@ pub(crate) struct ChainState {
 /// User-facing feature toggles owned by slash commands.
 pub(crate) struct SlashState {
     pub show_reasoning: bool,
-    pub reasoning_enabled: bool,
+    pub reasoning: Option<ReasoningLevel>,
     pub todo_tools_enabled: bool,
 }
 

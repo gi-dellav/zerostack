@@ -204,7 +204,7 @@ async fn apply_model(ctx: &mut SlashCtx<'_>, model_id: &str) {
     let new_model = compact_str::CompactString::new(model_id);
     let new_agent = ctx
         .agent_build_ctx()
-        .rebuild_agent(&new_model, *ctx.reasoning_enabled)
+        .rebuild_agent(&new_model, *ctx.reasoning)
         .await;
     *ctx.agent = Some(new_agent);
     ctx.session.model = new_model.clone();
@@ -273,7 +273,7 @@ async fn handle_provider(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resu
             ctx.session.output_token_cost = outc;
         }
     }
-    ctx.rebuild_agent_with_client(new_provider, *ctx.reasoning_enabled)
+    ctx.rebuild_agent_with_client(new_provider, *ctx.reasoning)
         .await?;
     ctx.session.provider = compact_str::CompactString::new(new_provider);
     ctx.session
@@ -303,7 +303,7 @@ async fn handle_model(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<
     let new_model = compact_str::CompactString::new(parts[1].trim());
     let new_agent = ctx
         .agent_build_ctx()
-        .rebuild_agent(&new_model, *ctx.reasoning_enabled)
+        .rebuild_agent(&new_model, *ctx.reasoning)
         .await;
     *ctx.agent = Some(new_agent);
     ctx.session.model = new_model.clone();
@@ -356,7 +356,7 @@ async fn handle_models(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result
     if parts.len() >= 2 && !refresh {
         let arg = parts[1].trim();
         if let Some(q) = qm.get(arg) {
-            ctx.rebuild_agent_with_client(&q.provider, *ctx.reasoning_enabled)
+            ctx.rebuild_agent_with_client(&q.provider, *ctx.reasoning)
                 .await?;
             apply_model(ctx, &q.model).await;
             ctx.session.provider = compact_str::CompactString::new(&q.provider);

@@ -149,6 +149,9 @@ pub struct Config {
     pub show_tool_details: Option<ShowToolDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_reasoning: Option<bool>,
+    /// Startup reasoning level sent to the provider. Absent sends nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<types::ReasoningLevel>,
     /// Configurable status-bar (up to 3 lines). When absent, a built-in
     /// default layout is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -483,6 +486,10 @@ impl Config {
 
     pub fn resolve_show_reasoning(&self) -> bool {
         self.show_reasoning.unwrap_or(false)
+    }
+
+    pub fn resolve_reasoning(&self) -> Option<types::ReasoningLevel> {
+        self.reasoning
     }
 
     pub fn resolve_auto_update_prompts(&self) -> Option<bool> {

@@ -216,6 +216,7 @@ Accepted top-level keys:
 | `default_permission_mode` | string  | Permission mode when no mode boolean/CLI flag is set. Accepts: `standard` (default), `restrictive`, `readonly`, `guarded`, `yolo`.                                          |
 | `show_tool_details`       | boolean or integer | Show tool-result previews in the TUI. `false` hides output, `true` shows all lines, an integer limits to that many lines (e.g. `3`). Default: `3`. |
 | `show_reasoning`          | boolean | Show streamed reasoning text in the TUI. Can still be toggled at runtime with `Ctrl+R` or `/reasoning`. Default: `false`. |
+| `reasoning`               | string  | Startup reasoning level sent to the provider, in the TUI, headless `-p`/`--loop`, and ACP: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. rig maps it per provider (e.g. `reasoning_effort` on OpenAI-compatible Chat Completions, where `off` becomes `"none"`); when rig's model catalog marks the model as non-reasoning, the level is skipped silently instead of failing the request, but a model rig does not know still receives the field, so leave the level unset for a gateway that rejects it. Change it at runtime with `/reasoning <level>`. A `reasoning_effort` key in `extra_body` wins over this setting. Default: unset (nothing sent; the provider default applies). |
 | `statusline`              | table   | Configurable status bar (up to 3 lines of colored segments). When absent, a built-in default layout is used. See Status bar below. |
 | `chat_left_margin`        | integer | Left padding (columns) for the chat area only; input and status rows are unaffected. Default: `0`. |
 | `mouse_capture`           | boolean | When `true` (default), the TUI captures mouse events so zerostack can handle scrolling, click-to-place-cursor, and drag-to-select/copy. When `false`, mouse selection/copy/paste is handled by your terminal emulator instead, but in-app mouse features — including mouse-wheel scrolling — are disabled. Use `PgUp`/`PgDn`, `Ctrl+Up`/`Ctrl+Down`, or `Home`/`End` to scroll when mouse capture is off. |
@@ -722,6 +723,12 @@ global `extra_body` does not follow model switches, so prefer setting it per
 `quick_models` entry — bundled with the matching `provider`/`model` — when the
 parameter is tied to a specific provider.
 
+`extra_body` is merged after the typed request options, so a raw reasoning key
+in it (e.g. `reasoning_effort` on an OpenAI-compatible provider) wins over the
+level set by `reasoning` / `/reasoning`. Drop the key from `extra_body`
+if you want `/reasoning` to control it. The reasoning level applies to the main
+agent only, not to `/btw`.
+
 ## Status bar
 
 The status bar at the bottom is configurable through `[statusline]`: up to 3
@@ -833,7 +840,7 @@ Available items:
 | `chain`               | Chain-of-prompts label. |
 | `compaction`          | Number of compactions (`cmp:<n>`). |
 | `btw`                 | `/btw` side-question token/cost usage. |
-| `reasoning`           | Shows `reasoning` when reasoning is enabled (hidden when off). |
+| `reasoning`           | Shows `reasoning` by default, `reasoning:<level>` once a level is set (e.g. `reasoning:high`), hidden when the level is `off`. |
 | `message_count`       | Number of messages in the session. |
 | `session_age`         | Time since the session was created (e.g. `5m`, `2h10m`). |
 | `session_updated`     | Time since the last message (same format). |

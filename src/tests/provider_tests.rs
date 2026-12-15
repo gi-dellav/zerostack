@@ -560,46 +560,13 @@ async fn minimax_baked_picker_hides_legacy_without_changing_saved_selection() {
     }
 }
 
-/// Capture the complete serialized SDK request, including bodies split across reads.
-async fn capture_minimax_request(
-    route: &str,
-    saved_model: Option<&str>,
-    extra: Option<serde_json::Value>,
-) -> (String, serde_json::Value) {
-    use crate::agent::builder::AgentBuild;
-    use crate::provider::{AnyAgent, OpenAiAgent, build_agent};
+/// Accept one HTTP request on `listener`, answer 400, and return its request
+/// line and complete JSON body (including bodies split across reads).
+pub(crate) fn spawn_request_capture(
+    listener: tokio::net::TcpListener,
+) -> tokio::task::JoinHandle<(String, serde_json::Value)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut config = minimax_recipe();
-    let mut custom = config.custom_providers_map();
-    let route_config = custom.get_mut(route).unwrap();
-    let original = reqwest::Url::parse(&route_config.base_url).unwrap();
-    let region = if route.contains("-cn-") {
-        "api.minimaxi.com"
-    } else {
-        "api.minimax.io"
-    };
-    assert_eq!(original.host_str(), Some(region));
-    if let Some(saved) = saved_model {
-        route_config.model = Some(saved.into());
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    route_config.base_url = format!(
-        "http://{}{}",
-        listener.local_addr().unwrap(),
-        original.path()
-    );
-    config.custom_providers = Some(custom.clone());
-    config.extra_body = extra.clone();
-    let cli = crate::cli::Cli {
-        provider: Some(route.into()),
-        no_tools: true,
-        ..Default::default()
-    };
-    let model_id = cli.resolve_model(&config);
-    assert_eq!(model_id, saved_model.unwrap_or("MiniMax-M3.1-Flash"));
-
-    let server = tokio::spawn(async move {
+    tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -643,7 +610,48 @@ async fn capture_minimax_request(
         })
         .await
         .expect("HTTP request timeout")
-    });
+    })
+}
+
+/// Capture the complete serialized SDK request, including bodies split across reads.
+async fn capture_minimax_request(
+    route: &str,
+    saved_model: Option<&str>,
+    extra: Option<serde_json::Value>,
+) -> (String, serde_json::Value) {
+    use crate::agent::builder::AgentBuild;
+    use crate::provider::{AnyAgent, OpenAiAgent, build_agent};
+
+    let mut config = minimax_recipe();
+    let mut custom = config.custom_providers_map();
+    let route_config = custom.get_mut(route).unwrap();
+    let original = reqwest::Url::parse(&route_config.base_url).unwrap();
+    let region = if route.contains("-cn-") {
+        "api.minimaxi.com"
+    } else {
+        "api.minimax.io"
+    };
+    assert_eq!(original.host_str(), Some(region));
+    if let Some(saved) = saved_model {
+        route_config.model = Some(saved.into());
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    route_config.base_url = format!(
+        "http://{}{}",
+        listener.local_addr().unwrap(),
+        original.path()
+    );
+    config.custom_providers = Some(custom.clone());
+    config.extra_body = extra.clone();
+    let cli = crate::cli::Cli {
+        provider: Some(route.into()),
+        no_tools: true,
+        ..Default::default()
+    };
+    let model_id = cli.resolve_model(&config);
+    assert_eq!(model_id, saved_model.unwrap_or("MiniMax-M3.1-Flash"));
+
+    let server = spawn_request_capture(listener);
     let client = create_client(route, Some("test-key"), &custom, None).unwrap();
     let context = crate::context::load_with_prompts_dirs(true, &[]);
     let agent = build_agent(
@@ -656,6 +664,7 @@ async fn capture_minimax_request(
             ask_tx: None,
             sandbox: crate::sandbox::Sandbox::new(false, "bwrap"),
             reasoning_enabled: false,
+            reasoning: None,
             temperature: None,
             extra_body: crate::config::resolve_extra_body(&config, &model_id),
             #[cfg(feature = "mcp")]

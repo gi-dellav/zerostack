@@ -135,8 +135,9 @@ You are in read-only mode. Only read files and explore.
 | `/editsys similarity` | Use SEARCH/REPLACE with fuzzy matching for edits (default). |
 | `/editsys hashedit` | Use CRC-32 tag-based edits (token-efficient, CAS-guarded). |
 | `/btw <message>` | Ask a quick side question in parallel, without touching the main conversation. It forks the current context (including the main agent's in-flight turn, if any), answers using read-only tools (read/grep/find_files/list_dir, no writes or bash), and prints the answer inline. Works even while the main agent is running. Nothing is written to history; its token cost is shown separately as `btw:$…`. Ctrl-C cancels an in-flight `/btw` without disturbing the main agent. |
-| `/reasoning` | Toggle LLM reasoning on/off (requires model support). |
-| `/thinking` | Alias for `/reasoning`. |
+| `/reasoning <level>` | Set the reasoning level sent to the provider: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. rig maps it per provider (e.g. `reasoning_effort` on OpenAI-compatible Chat Completions, `off` becomes `"none"`); when rig's model catalog marks the model as non-reasoning, the level is skipped silently instead of failing the request, but a model rig does not know still receives the field, so leave the level unset for a gateway that rejects it. A `reasoning_effort` set in `extra_body` wins over this level on the wire. Startup default: the `reasoning` config key; when neither is set, nothing is sent and the provider default applies. Like the bare toggle, it also shows streamed reasoning text for any level other than `off` and hides it for `off`, overriding `show_reasoning`. |
+| `/reasoning` | Toggle: from unset or `off` to `medium`, from any other level to `off`. Also shows/hides streamed reasoning text like `Ctrl+R`. |
+| `/thinking` | Alias for `/reasoning` (same arguments). |
 | `/review [msg]` | Run a one-shot code review. Activates the `review` prompt in readonly mode, submits a review message, and restores the previous prompt afterward. Without a message, auto-generates one based on session and worktree context. |
 | `/toggle` | Show available toggleable features. |
 | `/toggle todo [on\|off]` | Enable or disable todo-list tools. |
