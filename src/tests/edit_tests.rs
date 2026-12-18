@@ -914,3 +914,184 @@ async fn test_sim_fuzzy_skipped_above_budget() {
     assert!(err.contains("search text not found"), "{err}");
     assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
 }
+
+// ── Malformed SEARCH/REPLACE delimiters ────────────────────────────────
+
+#[tokio::test]
+async fn test_sim_malformed_opening_delimiter_middle_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("malformed_opener_middle.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = "\
+<<<<<<< SEARCH
+alpha
+=======
+ALPHA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH>
+beta
+=======
+BETA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+gamma
+=======
+GAMMA
+>>>>>>> REPLACE";
+    let err = sim_edit(tmp.path(), block).await.unwrap_err();
+    assert!(err.contains("<<<<<<< SEARCH>"), "unexpected error: {err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_malformed_opening_delimiter_first_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("malformed_opener_first.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = "\
+<<<<<<< SEARCH>
+alpha
+=======
+ALPHA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+beta
+=======
+BETA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+gamma
+=======
+GAMMA
+>>>>>>> REPLACE";
+    let err = sim_edit(tmp.path(), block).await.unwrap_err();
+    assert!(err.contains("<<<<<<< SEARCH>"), "unexpected error: {err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_malformed_opening_delimiter_last_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("malformed_opener_last.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = "\
+<<<<<<< SEARCH
+alpha
+=======
+ALPHA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+beta
+=======
+BETA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH>
+gamma
+=======
+GAMMA
+>>>>>>> REPLACE";
+    let err = sim_edit(tmp.path(), block).await.unwrap_err();
+    assert!(err.contains("<<<<<<< SEARCH>"), "unexpected error: {err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_malformed_separator_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("malformed_separator.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = "\
+<<<<<<< SEARCH
+alpha
+=======
+ALPHA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+beta
+======= EXTRA
+BETA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+gamma
+=======
+GAMMA
+>>>>>>> REPLACE";
+    let err = sim_edit(tmp.path(), block).await.unwrap_err();
+    assert!(err.contains("======= EXTRA"), "unexpected error: {err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_malformed_end_delimiter_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("malformed_end.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = "\
+<<<<<<< SEARCH
+alpha
+=======
+ALPHA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+beta
+=======
+BETA
+>>>>>>> REPLACE EXTRA
+
+<<<<<<< SEARCH
+gamma
+=======
+GAMMA
+>>>>>>> REPLACE";
+    let err = sim_edit(tmp.path(), block).await.unwrap_err();
+    assert!(
+        err.contains(">>>>>>> REPLACE EXTRA"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_valid_three_block_call_is_atomic() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("valid_three_blocks.txt");
+    std::fs::write(tmp.path(), "alpha\nbeta\ngamma\n").unwrap();
+    let block = "\
+<<<<<<< SEARCH
+alpha
+=======
+ALPHA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+beta
+=======
+BETA
+>>>>>>> REPLACE
+
+<<<<<<< SEARCH
+gamma
+=======
+GAMMA
+>>>>>>> REPLACE";
+    let result = sim_edit(tmp.path(), block).await.unwrap();
+    assert!(result.contains("Applied 3 edit(s)"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path()).unwrap(),
+        "ALPHA\nBETA\nGAMMA\n"
+    );
+}
