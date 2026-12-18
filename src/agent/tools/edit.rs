@@ -37,55 +37,108 @@ impl EditTool {
 
 // ── V1: Similarity (SEARCH/REPLACE) ──────────────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParsePhase {
+    BetweenBlocks,
+    Search,
+    Replace,
+}
+
+fn is_delimiter_like(trimmed: &str) -> bool {
+    trimmed.starts_with("<<<<<<<")
+        || trimmed.starts_with("=======")
+        || trimmed.starts_with(">>>>>>>")
+}
+
+fn malformed_delimiter_error(line_num: usize, trimmed: &str, expected: &str) -> ToolError {
+    ToolError::Msg(format!(
+        "Line {line_num}: malformed SEARCH/REPLACE delimiter '{trimmed}'. Expected {expected}."
+    ))
+}
+
 fn parse_blocks(raw: &str) -> Result<Vec<EditBlock>, ToolError> {
+    let has_delimiter = raw.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "<<<<<<< SEARCH" || is_delimiter_like(trimmed)
+    });
+    if !has_delimiter {
+        return Err(ToolError::Msg(
+            "No SEARCH/REPLACE blocks found. Use format:\n<<<<<<< SEARCH\nexisting code to find\n=======\nreplacement code\n>>>>>>> REPLACE\n\nMultiple blocks can be included for editing different parts of the same file."
+                .to_string(),
+        ));
+    }
+
     let mut blocks = Vec::new();
-    let mut in_block = false;
     let mut search_lines: Vec<String> = Vec::new();
     let mut replace_lines: Vec<String> = Vec::new();
-    let mut phase: u8 = 0;
+    let mut phase = ParsePhase::BetweenBlocks;
 
-    for line in raw.lines() {
-        match line.trim() {
-            "<<<<<<< SEARCH" => {
-                if in_block {
-                    return Err(ToolError::Msg(
-                        "Nested SEARCH/REPLACE block detected. Close each block with >>>>>>> REPLACE before starting a new one.".to_string(),
+    for (idx, line) in raw.lines().enumerate() {
+        let line_num = idx + 1;
+        let trimmed = line.trim();
+        match phase {
+            ParsePhase::BetweenBlocks => {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed == "<<<<<<< SEARCH" {
+                    search_lines.clear();
+                    replace_lines.clear();
+                    phase = ParsePhase::Search;
+                } else {
+                    return Err(malformed_delimiter_error(
+                        line_num,
+                        trimmed,
+                        "a blank line or '<<<<<<< SEARCH'",
                     ));
                 }
-                in_block = true;
-                search_lines.clear();
-                replace_lines.clear();
-                phase = 1;
             }
-            "=======" if phase == 1 => {
-                phase = 2;
-            }
-            ">>>>>>> REPLACE" if phase == 2 => {
-                let search = search_lines.join("\n");
-                if search.is_empty() {
+            ParsePhase::Search => {
+                if trimmed == "<<<<<<< SEARCH" {
                     return Err(ToolError::Msg(format!(
-                        "Block {} has empty search text. Each block must have a non-empty SEARCH section.",
-                        blocks.len() + 1
+                        "Line {line_num}: nested SEARCH/REPLACE block detected ('{trimmed}'). Close each block with >>>>>>> REPLACE before starting a new one."
                     )));
                 }
-                blocks.push(EditBlock {
-                    search,
-                    replace: replace_lines.join("\n"),
-                });
-                in_block = false;
-                phase = 0;
+                if trimmed == "=======" {
+                    phase = ParsePhase::Replace;
+                } else if is_delimiter_like(trimmed) {
+                    return Err(malformed_delimiter_error(
+                        line_num,
+                        trimmed,
+                        "'=======' to separate SEARCH from REPLACE",
+                    ));
+                } else {
+                    search_lines.push(line.to_string());
+                }
             }
-            _ if phase == 1 => {
-                search_lines.push(line.to_string());
+            ParsePhase::Replace => {
+                if trimmed == ">>>>>>> REPLACE" {
+                    let search = search_lines.join("\n");
+                    if search.is_empty() {
+                        return Err(ToolError::Msg(format!(
+                            "Block {} has empty search text. Each block must have a non-empty SEARCH section.",
+                            blocks.len() + 1
+                        )));
+                    }
+                    blocks.push(EditBlock {
+                        search,
+                        replace: replace_lines.join("\n"),
+                    });
+                    phase = ParsePhase::BetweenBlocks;
+                } else if is_delimiter_like(trimmed) {
+                    return Err(malformed_delimiter_error(
+                        line_num,
+                        trimmed,
+                        "'>>>>>>> REPLACE' to close the block",
+                    ));
+                } else {
+                    replace_lines.push(line.to_string());
+                }
             }
-            _ if phase == 2 => {
-                replace_lines.push(line.to_string());
-            }
-            _ => {}
         }
     }
 
-    if in_block {
+    if phase != ParsePhase::BetweenBlocks {
         return Err(ToolError::Msg(
             "Unclosed SEARCH/REPLACE block. Each block must end with >>>>>>> REPLACE.".to_string(),
         ));
