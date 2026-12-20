@@ -1309,6 +1309,56 @@ async fn finish_turn(
     let mut sessions = state.sessions.lock().await;
     if let Some(sess) = sessions.get_mut(session_id) {
         sess.finish_turn(turn_id, response);
+        if response.is_some_and(|r| !r.is_empty()) {
+            persist_session(state, session_id, sess);
+        }
+    }
+}
+
+/// Store the plain-text transcript so `session/load` and `session/list` find
+/// it after a restart. Tool calls are deliberately not stored: a resumed
+/// session never replays side-effecting tools. Failures are logged only.
+fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState) {
+    let id = session_id.to_string();
+    if validate_session_id(&id).is_err() {
+        return;
+    }
+    let mut stored = Session::new(
+        state.cfg.provider.as_deref().unwrap_or(""),
+        state.cfg.model.as_deref().unwrap_or(""),
+        state.cfg.context_window.unwrap_or(0),
+        "",
+    );
+    stored.id = id.as_str().into();
+    stored.working_dir = sess.cwd.to_string_lossy().as_ref().into();
+    if let Some(prev) = crate::session::storage::find_sessions_by_prefix(&id)
+        .ok()
+        .and_then(|v| v.into_iter().find(|s| s.id == id.as_str()))
+    {
+        stored.created_at = prev.created_at;
+        stored.name = prev.name;
+    }
+    if stored.name.is_empty()
+        && let Some((_, first)) = sess
+            .transcript
+            .iter()
+            .find(|(r, _)| *r == MessageRole::User)
+    {
+        // The first user message titles the conversation in session/list.
+        let title: String = first
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(60)
+            .collect();
+        stored.name = title.as_str().into();
+    }
+    for (role, text) in &sess.transcript {
+        stored.add_message(*role, text);
+    }
+    if let Err(e) = crate::session::storage::save_session(&stored) {
+        tracing::warn!("ACP session {id} not saved: {e}");
     }
 }
 
@@ -1538,28 +1588,24 @@ async fn handle_list_sessions(
         .unwrap_or_else(|| PathBuf::from("/"));
 
     let mut infos: Vec<SessionInfo> = Vec::new();
-    // Live sessions first: they are not on disk (ACP sessions are in-memory).
+    // Stored sessions carry title and update time; live ones add what is not on disk yet.
+    let stored = crate::session::storage::find_recent_sessions(LIST_LIMIT)
+        .map_err(|e| agent_client_protocol::Error::new(-32603, format!("session list: {e}")))?;
+    for session in &stored {
+        if stored_session_matches_cwd(session, req.cwd.as_deref()) {
+            infos.push(session_info(session, &fallback_cwd));
+        }
+    }
     {
         let sessions = state.sessions.lock().await;
         for (id, sess) in sessions.iter() {
             if req.cwd.as_ref().is_some_and(|cwd| cwd != &sess.cwd) {
                 continue;
             }
-            infos.push(SessionInfo::new(id.clone(), sess.cwd.clone()));
+            if !infos.iter().any(|i| &i.session_id == id) {
+                infos.push(SessionInfo::new(id.clone(), sess.cwd.clone()));
+            }
         }
-    }
-
-    let stored = crate::session::storage::find_recent_sessions(LIST_LIMIT)
-        .map_err(|e| agent_client_protocol::Error::new(-32603, format!("session list: {e}")))?;
-    for session in &stored {
-        if !stored_session_matches_cwd(session, req.cwd.as_deref()) {
-            continue;
-        }
-        let info = session_info(session, &fallback_cwd);
-        if infos.iter().any(|i| i.session_id == info.session_id) {
-            continue;
-        }
-        infos.push(info);
     }
 
     responder.respond(ListSessionsResponse::new(infos))
