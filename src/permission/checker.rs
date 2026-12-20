@@ -260,7 +260,27 @@ impl PermissionChecker {
         }
     }
 
+    /// Path tools that would be allowed outside the project directory (including
+    /// through a symlink) fall back to `external_directory` rules, then to Ask.
+    /// Yolo mode keeps its explicit "allow everything" contract.
     fn resolve_path_action(
+        &self,
+        tool: &str,
+        matched: &SmallVec<[Action; 4]>,
+        abs_path: &str,
+    ) -> Action {
+        let action = self.resolve_path_action_inner(tool, matched, abs_path);
+        if action == Action::Allow
+            && self.mode != SecurityMode::Yolo
+            && self.is_path_tool(tool)
+            && self.is_external_path(abs_path)
+        {
+            return self.match_ext_dir(abs_path).unwrap_or(Action::Ask);
+        }
+        action
+    }
+
+    fn resolve_path_action_inner(
         &self,
         tool: &str,
         matched: &SmallVec<[Action; 4]>,

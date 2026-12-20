@@ -2146,3 +2146,43 @@ fn default_rules_still_allow_read_only_forms() {
         assert_eq!(checker.check("bash", cmd), CheckResult::Allowed, "{cmd}");
     }
 }
+
+// --- Project scope applies to allowed reads and writes ---
+
+#[test]
+fn guarded_read_outside_project_asks_but_inside_is_allowed() {
+    let configs = configs_from(PermissionConfig::default());
+    let mut checker = PermissionChecker::new(
+        &configs,
+        SecurityMode::Guarded,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    assert!(matches!(
+        checker.check_path("read", "/home/user/project/a.txt"),
+        CheckResult::Allowed
+    ));
+    assert!(matches!(
+        checker.check_path("read", "/etc/hosts"),
+        CheckResult::Ask
+    ));
+}
+
+#[test]
+fn explicit_allow_rule_does_not_bypass_project_scope() {
+    let config = PermissionConfig {
+        read: Some(ToolPerm::Simple(Action::Allow)),
+        ..PermissionConfig::default()
+    };
+    let configs = configs_from(config);
+    let mut checker = PermissionChecker::new(
+        &configs,
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    assert!(matches!(
+        checker.check_path("read", "/etc/hosts"),
+        CheckResult::Ask
+    ));
+}
