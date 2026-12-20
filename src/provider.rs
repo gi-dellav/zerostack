@@ -1583,29 +1583,36 @@ fn build_opencode_client(
     })
 }
 
-/// Builds an OpenAiModel (Responses / Completions) into the matching OpenAiAgent.
-async fn build_openai_agent(model: OpenAiModel, build: AgentBuild<'_>) -> OpenAiAgent {
-    match model {
-        OpenAiModel::Responses(m) => {
-            OpenAiAgent::Responses(builder::build_agent_inner(m, build).await)
-        }
-        OpenAiModel::Completions(m) => {
-            OpenAiAgent::Completions(builder::build_agent_inner(m, build).await)
-        }
-    }
+pub async fn build_agent(model: AnyModel, build: AgentBuild<'_>) -> AnyAgent {
+    build_configured_agent(model, build, std::convert::identity).await
 }
 
-pub async fn build_agent(model: AnyModel, build: AgentBuild<'_>) -> AnyAgent {
+pub async fn build_configured_agent(
+    model: AnyModel,
+    build: AgentBuild<'_>,
+    configure: impl FnOnce(rig::agent::AgentBuilder) -> rig::agent::AgentBuilder,
+) -> AnyAgent {
     match model {
         AnyModel::OpenRouter(m) => {
             let mut build = build;
             build.extra_body = merge_extra_body(m.extra, build.extra_body);
-            AnyAgent::OpenRouter(builder::build_agent_inner(m.model, build).await)
+            AnyAgent::OpenRouter(builder::build_agent_inner(m.model, build, configure).await)
         }
-        AnyModel::OpenAI(m) => AnyAgent::OpenAI(build_openai_agent(m, build).await),
-        AnyModel::Anthropic(m) => AnyAgent::Anthropic(builder::build_agent_inner(m, build).await),
-        AnyModel::Gemini(m) => AnyAgent::Gemini(builder::build_agent_inner(m, build).await),
-        AnyModel::Ollama(m) => AnyAgent::Ollama(builder::build_agent_inner(m, build).await),
+        AnyModel::OpenAI(OpenAiModel::Responses(m)) => AnyAgent::OpenAI(OpenAiAgent::Responses(
+            builder::build_agent_inner(m, build, configure).await,
+        )),
+        AnyModel::OpenAI(OpenAiModel::Completions(m)) => AnyAgent::OpenAI(
+            OpenAiAgent::Completions(builder::build_agent_inner(m, build, configure).await),
+        ),
+        AnyModel::Anthropic(m) => {
+            AnyAgent::Anthropic(builder::build_agent_inner(m, build, configure).await)
+        }
+        AnyModel::Gemini(m) => {
+            AnyAgent::Gemini(builder::build_agent_inner(m, build, configure).await)
+        }
+        AnyModel::Ollama(m) => {
+            AnyAgent::Ollama(builder::build_agent_inner(m, build, configure).await)
+        }
     }
 }
 

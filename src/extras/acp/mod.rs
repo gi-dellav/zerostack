@@ -1,3 +1,4 @@
+mod compaction;
 pub mod config;
 
 use std::collections::HashMap;
@@ -87,6 +88,19 @@ struct SessionState {
     /// The session's permission checker, built on its first prompt and reused
     /// so "allow always" answers outlive the turn they were given in.
     permission: Option<PermCheck>,
+    /// Last real `input_tokens` reported by the provider and the `messages.len()`
+    /// at which it was recorded, for calibrated context-window tracking.
+    calibrated_tokens: u64,
+    calibrated_msg_count: usize,
+    /// Effective token count after the most recent compaction (hysteresis floor).
+    last_compaction_tokens: u64,
+    /// Consecutive calls whose measured prefill was slow for their context size
+    /// (see `prefill_is_slow`) and turns finished since the last compaction.
+    slow_prefills: u8,
+    turns_since_compaction: u32,
+    /// Rolling compaction summary passed to subsequent compactions.
+    compaction_summary: Option<String>,
+    compacted_prefix: usize,
     #[cfg(feature = "mcp")]
     mcp_manager: Option<Arc<crate::extras::mcp::McpClientManager>>,
     #[cfg(feature = "mcp")]
@@ -102,6 +116,13 @@ impl SessionState {
             cancel_tx: None,
             pending: None,
             permission: None,
+            calibrated_tokens: 0,
+            calibrated_msg_count: 0,
+            last_compaction_tokens: 0,
+            slow_prefills: 0,
+            turns_since_compaction: 0,
+            compaction_summary: None,
+            compacted_prefix: 0,
             #[cfg(feature = "mcp")]
             mcp_manager: None,
             #[cfg(feature = "mcp")]
@@ -145,6 +166,15 @@ impl SessionState {
     /// unanswered user message — providers reject two in a row. A stale id
     /// (the session was closed and reloaded meanwhile) is ignored.
     fn finish_turn(&mut self, turn_id: u64, response: Option<&str>) {
+        self.finish_turn_with_metrics(turn_id, response, 0);
+    }
+
+    fn finish_turn_with_metrics(
+        &mut self,
+        turn_id: u64,
+        response: Option<&str>,
+        input_tokens: u64,
+    ) {
         let Some(pending) = self.pending else {
             return;
         };
@@ -158,12 +188,35 @@ impl SessionState {
                 self.messages.push(Message::assistant(response.to_string()));
                 self.transcript
                     .push((MessageRole::Assistant, response.to_string()));
+                if input_tokens > 0 {
+                    self.calibrated_tokens = input_tokens;
+                    self.calibrated_msg_count = self.messages.len();
+                }
             }
             None => {
                 self.messages.truncate(pending.messages_len);
                 self.transcript.truncate(pending.transcript_len);
             }
         }
+    }
+
+    fn install_compaction(&mut self, summary: String, cut: usize) -> u64 {
+        let cut = cut.max(usize::from(self.compaction_summary.is_some()));
+        self.compacted_prefix += cut - usize::from(self.compaction_summary.is_some());
+        self.messages.splice(
+            ..cut,
+            [Message::assistant(format!(
+                "[Recap of my prior work in this conversation]\n{summary}"
+            ))],
+        );
+        self.compaction_summary = Some(summary);
+        let tokens = acp_effective_tokens(0, 0, &self.messages);
+        self.last_compaction_tokens = tokens;
+        self.slow_prefills = 0;
+        self.turns_since_compaction = 0;
+        self.calibrated_tokens = 0;
+        self.calibrated_msg_count = 0;
+        tokens
     }
 
     /// Ask the in-flight turn to stop. Returns whether one was running: a
@@ -1006,6 +1059,41 @@ async fn handle_prompt(
 
 // --- Prompt Execution ---
 
+/// Spots a model that keeps issuing the same tool call (a degenerate loop that
+/// the provider's sampling does not break): four identical calls among the last
+/// eight. Edits and writes reset it, since the same command can then legitimately
+/// give a new result (re-running tests).
+#[derive(Default)]
+struct LoopWatch {
+    recent: std::collections::VecDeque<String>,
+    examined: Vec<String>,
+}
+
+impl LoopWatch {
+    /// Record a call. Returns a short description of everything examined so far
+    /// when the call completes a loop.
+    fn record(&mut self, name: &str, args: &str) -> Option<String> {
+        if matches!(name, "edit" | "write") {
+            self.recent.clear();
+            return None;
+        }
+        let signature = format!("{name} {args}");
+        let target: String = signature.chars().take(90).collect();
+        if !self.examined.contains(&target) && self.examined.len() < 40 {
+            self.examined.push(target);
+        }
+        self.recent.push_back(signature.clone());
+        if self.recent.len() > 8 {
+            self.recent.pop_front();
+        }
+        if self.recent.iter().filter(|s| **s == signature).count() < 4 {
+            return None;
+        }
+        self.recent.clear();
+        Some(self.examined.join("; "))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     state: &AcpState,
@@ -1069,7 +1157,15 @@ async fn run_prompt(
     let turn_cli = state.cli.clone();
     // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
     let reasoning = state.cfg.resolve_reasoning();
-    let agent = crate::provider::build_agent(
+    let (compaction_tx, mut compaction_rx) = tokio::sync::mpsc::unbounded_channel();
+    let compaction = compaction::LiveCompaction::new(
+        &state.cfg,
+        client.clone(),
+        model_str.to_string(),
+        provider_str.as_str() == "anthropic",
+        compaction_tx,
+    );
+    let agent = crate::provider::build_configured_agent(
         model,
         crate::agent::builder::AgentBuild {
             cli: &turn_cli,
@@ -1085,13 +1181,18 @@ async fn run_prompt(
             #[cfg(feature = "mcp")]
             mcp_manager: mcp_manager.as_deref(),
         },
+        |builder| match compaction.clone() {
+            Some(hook) => builder.add_hook(hook),
+            None => builder,
+        },
     )
     .await;
 
     let runner = agent
+        .clone()
         .spawn_runner(
             crate::agent::runner::UserPrompt::text(prompt_text.to_string()),
-            history,
+            history.clone(),
             crate::retry::RetryConfig::default(),
             #[cfg(feature = "hooks")]
             None,
@@ -1100,14 +1201,25 @@ async fn run_prompt(
     // Aborting on cancel is what actually stops the work: dropping the
     // receiver alone leaves the runner task driving the stream, and therefore
     // keeps executing tools, invisibly.
-    let abort = runner.abort_handle.clone();
+    let mut abort = runner.abort_handle.clone();
     let mut rx = runner.event_rx;
+    // Loop breaker state: see `LoopWatch`.
+    let mut watch = LoopWatch::default();
+    let mut restarts: u8 = 0;
 
     // In-flight main-agent calls by `AgentEvent` id (rig's
     // `internal_call_id`) to the ACP ToolCallId announced for them. A map,
     // not a single slot: a parallel batch streams every `ToolCall` before
     // the first `ToolResult`.
     let mut tool_call_ids: HashMap<CompactString, ToolCallId> = HashMap::new();
+    let mut last_input_tokens: u64 = 0;
+    let mut published_live_tokens = 0;
+    let mut last_cached_tokens: u64 = 0;
+    // Time from sending a model call to its first streamed event, for the last
+    // call. Tool execution is excluded: the clock restarts at each `ToolResult`.
+    let mut call_started = std::time::Instant::now();
+    let mut awaiting_first = true;
+    let mut last_ttft_ms: u64 = 0;
     let mut final_response = String::new();
     let mut cancelled = false;
     let mut cancel_rx = cancel_rx;
@@ -1115,6 +1227,7 @@ async fn run_prompt(
     // must not be polled again.
     let mut cancel_closed = false;
 
+    let mut compaction_open = true;
     loop {
         let event = tokio::select! {
             // `session/cancel` from the client (or the session being closed).
@@ -1134,11 +1247,33 @@ async fn run_prompt(
                     }
                 }
             }
+            update = compaction_rx.recv(), if compaction_open => {
+                if let Some((used, window, phase)) = update {
+                    send_usage(&cx, &session_id, used, window, phase);
+                    if phase == "estimated" {
+                        published_live_tokens = used;
+                        call_started = std::time::Instant::now();
+                        awaiting_first = true;
+                    }
+                } else {
+                    compaction_open = false;
+                }
+                continue;
+            }
             event = rx.recv() => event,
         };
         let Some(event) = event else {
             break;
         };
+        if awaiting_first
+            && matches!(
+                event,
+                AgentEvent::Token(_) | AgentEvent::Reasoning(_) | AgentEvent::ToolCall { .. }
+            )
+        {
+            awaiting_first = false;
+            last_ttft_ms = call_started.elapsed().as_millis() as u64;
+        }
         match event {
             AgentEvent::Token(text) => {
                 final_response.push_str(&text);
@@ -1186,6 +1321,47 @@ async fn run_prompt(
                 );
                 if let Err(e) = cx.send_notification(notif) {
                     tracing::warn!("ACP failed to send tool call notification: {}", e);
+                }
+                // A model stuck repeating one call burns its turn limit and loses the
+                // whole turn. Stop it and continue once or twice with a short map of
+                // what it already examined, in a context without the loop.
+                if let Some(examined) = watch.record(&name, &args_str)
+                    && restarts < 2
+                {
+                    restarts += 1;
+                    abort.abort();
+                    for (_, pending) in tool_call_ids.drain() {
+                        let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+                        let _ = cx.send_notification(SessionNotification::new(
+                            session_id.clone(),
+                            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(pending, fields)),
+                        ));
+                    }
+                    let note = ContentChunk::new(ContentBlock::Text(TextContent::new(
+                        "(stopped a repeating step; continuing with a short list of what was already examined)".to_string(),
+                    )));
+                    let _ = cx.send_notification(SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::AgentThoughtChunk(note),
+                    ));
+                    let nudge = format!(
+                        "{prompt_text}\n\n[Note: your previous attempt stopped because it repeated the same tool call. Already examined: {examined}. Do not repeat those calls. Use at most about 25 further tool calls, then write the complete answer.]"
+                    );
+                    let next = agent
+                        .clone()
+                        .spawn_runner(
+                            crate::agent::runner::UserPrompt::text(nudge),
+                            history.clone(),
+                            crate::retry::RetryConfig::default(),
+                            #[cfg(feature = "hooks")]
+                            None,
+                        )
+                        .await;
+                    abort = next.abort_handle.clone();
+                    rx = next.event_rx;
+                    final_response.clear();
+                    awaiting_first = true;
+                    call_started = std::time::Instant::now();
                 }
             }
             AgentEvent::SubagentToolCall { name, args } => {
@@ -1252,11 +1428,31 @@ async fn run_prompt(
                     tracing::warn!("ACP failed to send retry notification: {}", e);
                 }
             }
-            AgentEvent::CompletionCall { .. } => {
-                // Mid-stream provider usage; ACP has no status bar to update, so
-                // there is nothing to surface for this event.
+            AgentEvent::CompletionCall {
+                input_tokens,
+                cached_input_tokens,
+                ..
+            } => {
+                if input_tokens > 0 {
+                    last_input_tokens = input_tokens;
+                    last_cached_tokens = cached_input_tokens;
+                    if let Some(window) = state.cfg.context_window
+                        && input_tokens != published_live_tokens
+                    {
+                        published_live_tokens = input_tokens;
+                        send_usage(&cx, &session_id, input_tokens, window, "measured");
+                    }
+                }
+                call_started = std::time::Instant::now();
+                awaiting_first = true;
             }
-            AgentEvent::Done { response, .. } => {
+            AgentEvent::Done {
+                response,
+                last_call,
+            } => {
+                if last_call.input_tokens > 0 {
+                    last_input_tokens = last_call.input_tokens;
+                }
                 final_response = response.to_string();
                 break;
             }
@@ -1276,6 +1472,7 @@ async fn run_prompt(
                 // answering, so the client's next prompt sees clean history.
                 abort.abort();
                 finish_turn(state, &session_id, turn_id, None).await;
+                restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
                 let _ = responder.respond(PromptResponse::new(StopReason::Refusal));
                 return Ok(());
             }
@@ -1287,16 +1484,88 @@ async fn run_prompt(
         // it would leave a truncated assistant turn in the history; the prompt
         // is rolled back too, so the turn leaves no trace.
         finish_turn(state, &session_id, turn_id, None).await;
+        restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
         let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
         return Ok(());
     }
 
+    let completed_summary = match compaction {
+        Some(hook) => hook.completed_summary().await,
+        None => None,
+    };
     // Record the answer (or roll the prompt back if there was none) before
     // responding, so a follow-up prompt never races the bookkeeping.
-    finish_turn(state, &session_id, turn_id, Some(&final_response)).await;
+    finish_turn_with_metrics(
+        state,
+        &session_id,
+        turn_id,
+        Some(&final_response),
+        last_input_tokens,
+        completed_summary,
+    )
+    .await;
+
+    if last_input_tokens > 0 {
+        let mut sessions = state.sessions.lock().await;
+        if let Some(sess) = sessions.get_mut(&session_id) {
+            sess.turns_since_compaction = sess.turns_since_compaction.saturating_add(1);
+            sess.slow_prefills = if prefill_is_slow(
+                last_input_tokens.saturating_sub(last_cached_tokens),
+                last_ttft_ms,
+            ) {
+                sess.slow_prefills.saturating_add(1)
+            } else {
+                0
+            };
+        }
+    }
+
+    if let (true, Some(size)) = (last_input_tokens > 0, state.cfg.context_window) {
+        let used = {
+            let sessions = state.sessions.lock().await;
+            sessions.get(&session_id).map(|s| {
+                acp_effective_tokens(s.calibrated_tokens, s.calibrated_msg_count, &s.messages)
+            })
+        };
+        if let Some(used) = used {
+            // De-duplicate: skip only an exact duplicate of the last live
+            // emission; compaction phase notifications are untouched.
+            if used != published_live_tokens {
+                send_usage(&cx, &session_id, used, size, "measured");
+            }
+        }
+    }
+
+    if state.cfg.resolve_compact_enabled() {
+        maybe_compact_acp(state, &client, &model_str, &session_id, &cx).await;
+    }
 
     let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
     Ok(())
+}
+
+async fn restore_usage_after_abort(
+    state: &AcpState,
+    cx: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    published_live_tokens: u64,
+) {
+    let Some(window) = state
+        .cfg
+        .context_window
+        .filter(|_| published_live_tokens > 0)
+    else {
+        return;
+    };
+    let sessions = state.sessions.lock().await;
+    if let Some(sess) = sessions.get(session_id) {
+        let used = acp_effective_tokens(
+            sess.calibrated_tokens,
+            sess.calibrated_msg_count,
+            &sess.messages,
+        );
+        send_usage(cx, session_id, used, window, "measured");
+    }
 }
 
 /// End turn `turn_id` of `session_id`, if the session still exists.
@@ -1306,13 +1575,293 @@ async fn finish_turn(
     turn_id: u64,
     response: Option<&str>,
 ) {
+    finish_turn_with_metrics(state, session_id, turn_id, response, 0, None).await;
+}
+
+async fn finish_turn_with_metrics(
+    state: &AcpState,
+    session_id: &SessionId,
+    turn_id: u64,
+    response: Option<&str>,
+    input_tokens: u64,
+    compaction: Option<(usize, String)>,
+) {
     let mut sessions = state.sessions.lock().await;
     if let Some(sess) = sessions.get_mut(session_id) {
-        sess.finish_turn(turn_id, response);
+        let Some(pending) = sess.pending.filter(|pending| pending.id == turn_id) else {
+            return;
+        };
+        sess.finish_turn_with_metrics(turn_id, response, input_tokens);
         if response.is_some_and(|r| !r.is_empty()) {
+            if let Some((cut, summary)) = compaction {
+                // Keep the full latest user request and answer alongside the
+                // recap. ACP replays the original transcript from disk.
+                sess.install_compaction(summary, cut.min(pending.messages_len));
+                sess.calibrated_tokens = input_tokens;
+                sess.calibrated_msg_count = sess.messages.len();
+            }
             persist_session(state, session_id, sess);
         }
     }
+}
+
+const ACP_COMPACT_INSTRUCTIONS: &str = "Preserve all initial constraints, unique IDs/constants, user decisions, file paths read or modified, verified test or command outcomes (so completed side effects are never repeated), permission boundaries, and the newest instructions.";
+
+fn message_plain_text(msg: &Message) -> String {
+    match msg {
+        Message::User { content } => content
+            .iter()
+            .filter_map(|c| match c {
+                rig::completion::message::UserContent::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Message::Assistant(msg) => msg
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                rig::completion::message::AssistantContent::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Message::System { content } => content.clone(),
+    }
+}
+
+/// Early compaction needs a context-caused slowdown, not just a large context
+/// or a busy machine. The engine reports how much of the prompt it had to
+/// prefill (`prompt_tokens - cached_tokens`); that uncached part must be at
+/// least `EARLY_MIN_TOKENS`, and the first token must have taken at least
+/// `EARLY_MIN_TTFT_MS` and more than `EARLY_MS_PER_1K_TOKENS` per 1000 uncached
+/// tokens (cold prefill measured ~1.5 s per 1000 tokens on the default model).
+/// A warm prefix reuse, or a slow first token with little to prefill (load,
+/// expert reload), never qualifies.
+const EARLY_MIN_TOKENS: u64 = 24_576;
+const EARLY_MIN_TTFT_MS: u64 = 15_000;
+const EARLY_MS_PER_1K_TOKENS: u64 = 750;
+/// Two slow calls in a row, then at least this many turns between compactions,
+/// and a compaction must remove at least `EARLY_MIN_GAIN_PCT` of the context.
+const EARLY_SLOW_CALLS: u8 = 2;
+const EARLY_COOLDOWN_TURNS: u32 = 3;
+const EARLY_MIN_GAIN_PCT: u64 = 40;
+
+fn prefill_is_slow(uncached_tokens: u64, ttft_ms: u64) -> bool {
+    uncached_tokens >= EARLY_MIN_TOKENS
+        && ttft_ms >= EARLY_MIN_TTFT_MS
+        && ttft_ms.saturating_mul(1000) >= uncached_tokens.saturating_mul(EARLY_MS_PER_1K_TOKENS)
+}
+
+/// Whether a compaction that would leave `after` of `before` tokens is worth
+/// doing for a measured slowdown.
+fn early_compaction_due(
+    slow_prefills: u8,
+    turns_since_compaction: u32,
+    before: u64,
+    after: u64,
+) -> bool {
+    slow_prefills >= EARLY_SLOW_CALLS
+        && turns_since_compaction >= EARLY_COOLDOWN_TURNS
+        && before.saturating_sub(after).saturating_mul(100)
+            >= before.saturating_mul(EARLY_MIN_GAIN_PCT)
+}
+
+fn acp_effective_tokens(calibrated: u64, calibrated_count: usize, messages: &[Message]) -> u64 {
+    if calibrated == 0 {
+        return messages
+            .iter()
+            .map(|m| crate::session::Session::estimate_tokens(&message_plain_text(m)))
+            .sum();
+    }
+    let start = calibrated_count.min(messages.len());
+    let delta: u64 = messages[start..]
+        .iter()
+        .map(|m| crate::session::Session::estimate_tokens(&message_plain_text(m)))
+        .sum();
+    calibrated.saturating_add(delta)
+}
+
+fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
+    let mut accumulated = 0u64;
+    let mut cut_idx = 0usize;
+    for (i, msg) in messages.iter().enumerate().rev() {
+        if accumulated >= keep_recent {
+            cut_idx = i + 1;
+            break;
+        }
+        accumulated = accumulated.saturating_add(crate::session::Session::estimate_tokens(
+            &message_plain_text(msg),
+        ));
+    }
+    // Align to a User message boundary so history stays alternating User/Assistant.
+    while cut_idx > 0
+        && cut_idx < messages.len()
+        && !matches!(messages[cut_idx], Message::User { .. })
+    {
+        cut_idx -= 1;
+    }
+    cut_idx
+}
+
+/// Native ACP `usage_update`: tokens in context and the window compaction
+/// works against. `phase` is `compacting`, `measured` (provider-reported prompt
+/// size) or `estimated` (re-counted after a compaction, no provider figure yet).
+fn send_usage(
+    cx: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    used: u64,
+    size: u64,
+    phase: &str,
+) {
+    let mut usage = UsageUpdate::new(used, size);
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "phase".to_string(),
+        serde_json::Value::String(phase.to_string()),
+    );
+    usage.meta = Some(meta);
+    let _ = cx.send_notification(SessionNotification::new(
+        session_id.clone(),
+        SessionUpdate::UsageUpdate(usage),
+    ));
+}
+
+async fn maybe_compact_acp(
+    state: &AcpState,
+    client: &crate::provider::AnyClient,
+    model_str: &str,
+    session_id: &SessionId,
+    cx: &ConnectionTo<Client>,
+) {
+    let context_window = state.cfg.context_window.unwrap_or(32_768);
+    let reserve = state.cfg.reserve_tokens.unwrap_or(6_144);
+    let keep_recent = state.cfg.resolve_keep_recent_tokens();
+    let trigger = context_window.saturating_sub(reserve);
+
+    let (to_summarize, prev_summary, cut_idx, effective, overhead) = {
+        let sessions = state.sessions.lock().await;
+        let Some(sess) = sessions.get(session_id) else {
+            return;
+        };
+        if sess.pending.is_some() {
+            return;
+        }
+        let effective = acp_effective_tokens(
+            sess.calibrated_tokens,
+            sess.calibrated_msg_count,
+            &sess.messages,
+        );
+        let hysteresis_floor = sess.last_compaction_tokens.saturating_add(keep_recent / 2);
+        if effective <= hysteresis_floor {
+            return;
+        }
+        let near_limit = effective > trigger;
+        if !near_limit && sess.slow_prefills < EARLY_SLOW_CALLS {
+            return;
+        }
+        let cut_idx = select_acp_compaction_cut(&sess.messages, keep_recent);
+        if cut_idx < 2 {
+            return;
+        }
+        if !near_limit {
+            // Measured context-caused slowdown: only when it pays off.
+            let overhead = effective.saturating_sub(acp_effective_tokens(0, 0, &sess.messages));
+            let kept = acp_effective_tokens(0, 0, &sess.messages[cut_idx..]);
+            // The summary replaces the cut part; allow ~1000 tokens for it.
+            let after = overhead.saturating_add(kept).saturating_add(1_000);
+            if !early_compaction_due(
+                sess.slow_prefills,
+                sess.turns_since_compaction,
+                effective,
+                after,
+            ) {
+                return;
+            }
+        }
+        let session_msgs: Vec<crate::session::SessionMessage> = sess.messages[..cut_idx]
+            .iter()
+            .map(|m| {
+                let role = match m {
+                    Message::User { .. } => MessageRole::User,
+                    Message::Assistant(..) => MessageRole::Assistant,
+                    Message::System { .. } => MessageRole::System,
+                };
+                let text = message_plain_text(m);
+                let estimated_tokens = crate::session::Session::estimate_tokens(&text);
+                crate::session::SessionMessage {
+                    role,
+                    content: CompactString::from(text),
+                    estimated_tokens,
+                    tool: None,
+                    media: Vec::new(),
+                }
+            })
+            .collect();
+        // Prompt tokens the provider counted beyond the messages (system prompt,
+        // tool definitions): carried into the figure shown after compaction.
+        let overhead = effective.saturating_sub(acp_effective_tokens(0, 0, &sess.messages));
+        (
+            session_msgs,
+            sess.compaction_summary.clone(),
+            cut_idx,
+            effective,
+            overhead,
+        )
+    };
+
+    send_usage(cx, session_id, effective, context_window, "compacting");
+    let t0 = std::time::Instant::now();
+    let summary = match client
+        .compress_messages(
+            model_str,
+            &to_summarize,
+            prev_summary.as_deref(),
+            Some(ACP_COMPACT_INSTRUCTIONS),
+        )
+        .await
+    {
+        Ok(s) if !s.trim().is_empty() => s,
+        Ok(_) => {
+            send_usage(cx, session_id, effective, context_window, "measured");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("ACP auto-compaction failed (keeping full context): {e}");
+            send_usage(cx, session_id, effective, context_window, "measured");
+            return;
+        }
+    };
+    let compact_ms = t0.elapsed().as_millis();
+
+    let mut sessions = state.sessions.lock().await;
+    let Some(sess) = sessions.get_mut(session_id) else {
+        return;
+    };
+    if sess.pending.is_some() || sess.messages.len() < cut_idx {
+        send_usage(cx, session_id, effective, context_window, "measured");
+        return;
+    }
+    let post_tokens = sess.install_compaction(summary, cut_idx);
+    persist_session(state, session_id, sess);
+
+    tracing::info!(
+        "ACP auto-compacted session={session_id} cut={cut_idx} before_tokens={effective} after_tokens={post_tokens} elapsed_ms={compact_ms}"
+    );
+    send_usage(
+        cx,
+        session_id,
+        post_tokens.saturating_add(overhead),
+        context_window,
+        "estimated",
+    );
+    let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(format!(
+        "Compacted {cut_idx} earlier messages (~{effective} -> ~{post_tokens} tokens in {compact_ms} ms)."
+    ))));
+    let _ = cx.send_notification(SessionNotification::new(
+        session_id.clone(),
+        SessionUpdate::AgentThoughtChunk(chunk),
+    ));
 }
 
 /// Store the plain-text transcript so `session/load` and `session/list` find
@@ -1356,6 +1905,17 @@ fn persist_session(state: &AcpState, session_id: &SessionId, sess: &SessionState
     }
     for (role, text) in &sess.transcript {
         stored.add_message(*role, text);
+    }
+    if let Some(summary) = &sess.compaction_summary {
+        let prefix = sess.compacted_prefix.min(stored.messages.len());
+        // Keep the full transcript in the existing session file. Its native
+        // summary marker tells convert_history where to start after reload.
+        stored.compress(summary.clone(), 0, 0);
+        stored.messages[..=prefix].rotate_left(1);
+        if let Some(compaction) = stored.compactions.last_mut() {
+            compaction.first_kept_index = prefix + 1;
+            compaction.summarized_count = prefix;
+        }
     }
     if let Err(e) = crate::session::storage::save_session(&stored) {
         tracing::warn!("ACP session {id} not saved: {e}");
@@ -1559,11 +2119,20 @@ async fn handle_load_session(
         session_state.mcp_tool_titles = mcp_tool_titles;
     }
     #[cfg(not(feature = "mcp"))]
-    let session_state = SessionState::new(
+    let mut session_state = SessionState::new(
         crate::agent::runner::convert_history(&stored),
         transcript,
         req.cwd.clone(),
     );
+
+    let (summary, kept) = stored.compacted_context();
+    if let Some(summary) = summary {
+        session_state.compaction_summary = Some(summary.to_string());
+        session_state.compacted_prefix = stored.messages[..kept]
+            .iter()
+            .filter(|msg| matches!(msg.role, MessageRole::User | MessageRole::Assistant))
+            .count();
+    }
 
     if !insert_loaded_session(
         &mut *state.sessions.lock().await,
@@ -1683,6 +2252,26 @@ pub(crate) fn resolve_acp_mode(cli: &Cli, cfg: &Config) -> SecurityMode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_prefill_needs_large_context_and_cold_rate() {
+        // Cold prefill of a large uncached prompt: ~1.5 s per 1000 tokens.
+        assert!(prefill_is_slow(40_000, 60_000));
+        // Warm KV reuse on the same context.
+        assert!(!prefill_is_slow(40_000, 400));
+        // Slow but short (load, expert reload): never context-caused.
+        assert!(!prefill_is_slow(8_000, 30_000));
+        // Large but only mildly slow.
+        assert!(!prefill_is_slow(100_000, 20_000));
+    }
+
+    #[test]
+    fn early_compaction_needs_repeat_cooldown_and_gain() {
+        assert!(early_compaction_due(2, 3, 50_000, 20_000));
+        assert!(!early_compaction_due(1, 9, 50_000, 20_000)); // one slow call
+        assert!(!early_compaction_due(2, 2, 50_000, 20_000)); // cooldown
+        assert!(!early_compaction_due(2, 9, 50_000, 40_000)); // gain < 40%
+    }
+
     use super::*;
 
     fn empty_session() -> SessionState {
@@ -2116,5 +2705,65 @@ mod tests {
         assert_eq!(tool_kind("find_files"), ToolKind::Search);
         assert_eq!(tool_kind("list_dir"), ToolKind::Search);
         assert_eq!(tool_kind("mcp__x__y"), ToolKind::Other);
+    }
+
+    #[test]
+    fn finish_turn_records_calibrated_tokens_and_preserves_transcript() {
+        let mut s = empty_session();
+        let t = s.begin_turn("edit file").unwrap();
+        s.finish_turn_with_metrics(t.id, Some("Updated."), 1200);
+        assert_eq!(s.transcript.last().unwrap().1, "Updated.");
+        assert_eq!(message_plain_text(s.messages.last().unwrap()), "Updated.");
+        assert_eq!(s.calibrated_tokens, 1200);
+        assert_eq!(s.calibrated_msg_count, 2);
+    }
+
+    #[test]
+    fn acp_compaction_cut_aligns_to_user_turn_and_tracks_calibration() {
+        let mut messages = Vec::new();
+        for i in 0..6 {
+            messages.push(Message::user(format!("user turn {i} {}", "x".repeat(200))));
+            messages.push(Message::assistant(format!(
+                "assistant turn {i} {}",
+                "y".repeat(200)
+            )));
+        }
+        let cut = select_acp_compaction_cut(&messages, 250);
+        assert!(cut >= 2 && cut < messages.len());
+        assert!(matches!(messages[cut], Message::User { .. }));
+
+        let eff = acp_effective_tokens(1000, 10, &messages);
+        assert!(eff > 1000);
+    }
+}
+
+#[cfg(test)]
+mod loop_watch_tests {
+    use super::LoopWatch;
+
+    #[test]
+    fn flags_the_fourth_identical_call_and_ignores_varied_ones() {
+        let mut w = LoopWatch::default();
+        for i in 0..20 {
+            assert!(
+                w.record("read", &format!("{{\"path\":\"f{i}\"}}"))
+                    .is_none()
+            );
+        }
+        let mut hit = None;
+        for _ in 0..4 {
+            hit = w.record("grep", "{\"pattern\":\"x\"}");
+        }
+        assert!(hit.unwrap().contains("grep"));
+    }
+
+    #[test]
+    fn edits_reset_the_window() {
+        let mut w = LoopWatch::default();
+        for _ in 0..3 {
+            assert!(w.record("bash", "{\"command\":\"pytest\"}").is_none());
+        }
+        assert!(w.record("edit", "{}").is_none());
+        assert!(w.record("bash", "{\"command\":\"pytest\"}").is_none());
     }
 }
