@@ -37,13 +37,13 @@ zerostack --provider openai --model gpt-4o
 - [API Route](providers/ApiRoute.md)
 - [Cheaper Inference](providers/CheaperInference.md)
 - [HopBase](providers/HopBase.md)
+- [MartLLM](providers/UberLLM.md)
 - [MiniMax](providers/Minimax.md)
 - [OpenCode Zen / Go](providers/OpencodeZenGo.md)
 - [OpenLLM](providers/OpenLLM.md)
 - [Opper](providers/Opper.md)
 - [Standard Compute](providers/StandardCompute.md)
 - [TrustedRouter](providers/TrustedRouter.md)
-- [UberLLM](providers/UberLLM.md)
 
 ## Custom Providers
 
