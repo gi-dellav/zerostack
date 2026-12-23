@@ -283,7 +283,11 @@ pub struct AgentBuild<'a> {
     pub mcp_manager: Option<&'a McpClientManager>,
 }
 
-pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_>) -> Agent {
+pub async fn build_agent_inner(
+    model: DynModel<Completion>,
+    build: AgentBuild<'_>,
+    configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
+) -> Agent {
     let AgentBuild {
         cli,
         cfg,
@@ -326,7 +330,7 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
         preamble.push_str(crate::agent::prompt::RTK_PROMPT);
     }
 
-    let mut builder = AgentBuilder::new(model).preamble(&preamble);
+    let mut builder = configure(AgentBuilder::new(model).preamble(&preamble));
 
     if let Some(params) = additional_params {
         builder = builder.additional_params(params);
