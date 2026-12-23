@@ -18,6 +18,7 @@ fn make_context(prompts: &[(&str, &str)]) -> ContextFiles {
             .iter()
             .map(|(name, content)| (name.to_string(), content.to_string()))
             .collect::<HashMap<_, _>>(),
+        system_prompt: None,
         current_prompt: None,
         current_prompt_name: None,
         extra_prompts_dirs: Vec::new(),

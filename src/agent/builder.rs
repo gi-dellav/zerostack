@@ -75,13 +75,18 @@ pub fn build_preamble(context: &ContextFiles, reasoning_enabled: bool) -> String
     #[cfg(feature = "archmd")]
     let context_architecture = context.architecture.as_deref().unwrap_or("");
     let context_prompt = context.current_prompt.as_deref().unwrap_or("");
+    let base_prompt = context
+        .system_prompt
+        .as_deref()
+        .filter(|prompt| !prompt.trim().is_empty())
+        .unwrap_or(SYSTEM_PROMPT);
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
 
     let total_len = reasoning_prefix.len()
-        + SYSTEM_PROMPT.len()
+        + base_prompt.len()
         + 1
         + TODO_TOOLS_PROMPT.len()
         + if context.agents.is_some() {
@@ -143,7 +148,7 @@ pub fn build_preamble(context: &ContextFiles, reasoning_enabled: bool) -> String
 
     let mut preamble = String::with_capacity(total_len);
     preamble.push_str(reasoning_prefix);
-    preamble.push_str(SYSTEM_PROMPT);
+    preamble.push_str(base_prompt);
     preamble.push('\n');
     preamble.push_str(TODO_TOOLS_PROMPT);
     if !context_agents.is_empty() {
