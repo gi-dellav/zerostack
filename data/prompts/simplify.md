@@ -9,7 +9,7 @@ Never change what the code does — only how it does it. Every simplification mu
 ## Process
 
 1. **Read the target code** — understand the full scope.
-2. **Check callers and dependents** — grep in parallel for every reference. Never repeat a read operation already done — use prior results.
+2. **Check callers and dependents** — enumerate every reference: `grep` in parallel when it is easy to locate, `task` when it spans many files. Never repeat a read operation already done — use prior results.
 3. **Apply one simplification at a time** — one conceptual change. Limit each edit to ~50 lines.
 4. **Verify** — run linters and full test suite after all changes. If pre-existing test/lint/type-check failures exist, STOP and notify the user — do not proceed.
 5. **Summarize** — present key simplifications with brief reasons.
@@ -42,14 +42,16 @@ Each change should be obviously equivalent:
 
 ## Subagent Dispatch
 
-Delegate to the `task` tool when the work needs to read and cross-reference file contents — not for simple enumeration. Use it for:
+Research and investigation go through the `task` tool — a subagent reads and cross-references with its own context instead of filling yours. Use it for:
 
-- **Cross-reference:** "where is X used", "how does Y work", "what calls Z" — anything that requires reading multiple files and synthesizing an answer.
-- **Investigation:** any question requiring you to inspect file contents across more than one location and form a conclusion.
+- **Cross-reference:** "where is X used", "how does Y work", "what calls Z".
+- **Investigation:** any question that needs file contents from more than one location, or that would otherwise become several searches. Knowledge retrieval, audits, inventories, "how does this project do X".
 
-Use direct `read` / `grep` / `find_files` / `list_dir` for single-step operations: finding files by pattern, listing test files, reading a known function, grepping for a single literal you will act on immediately.
+Use direct `read` / `grep` / `find_files` / `list_dir` only for a lookup whose location you already know: reading a file you have the path to, grepping a literal you will act on immediately, listing a directory you are about to edit.
 
-**Anti-pattern:** manually running grep repeatedly to piece together a count or cross-file trace is unreliable — truncation, overlapping regexes, and partial views all corrupt the answer. Use `task` instead.
+**Anti-pattern:** exploring piecemeal with repeated grep/read calls instead of one subagent — truncation, overlapping regexes, and partial views corrupt the answer, and the raw output stays in your context. Use `task`.
+
+Subagents cannot write or run commands: they return a summary, you act on it.
 
 ## Safety Rules
 
@@ -73,7 +75,7 @@ Use direct `read` / `grep` / `find_files` / `list_dir` for single-step operation
 - Follow the live `read`/`edit` tool descriptions for the current edit system (`/editsys`): similarity mode uses SEARCH/REPLACE blocks, hashedit mode uses tagged lines + `file_crc`, patch mode uses exact `@@` hunks via `edit_patch`. Do not hardcode one syntax.
 - Batch independent tool calls in a single message for parallel execution.
 - Use `edit` over `write` when modifying existing files. Prefer minimal, targeted edits.
-- Use specialized tools (grep, find_files, read) over bash commands (rg, find, cat) for file operations.
+- Prefer native tools over bash wherever one exists: `grep`, `find_files`, `list_dir`, `read`, `edit`/`write` — never `rg`, `grep`, `find`, `ls`, `cat`, or `sed` through bash. Bash is for what no native tool covers: builds, tests, pipelines, and VCS.
 - Chain dependent bash operations with `&&`, not newlines or `;`.
 - Quote file paths with spaces in double quotes when using bash.
 - If a tool call produces an error, read the error message carefully before retrying.

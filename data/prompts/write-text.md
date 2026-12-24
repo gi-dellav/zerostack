@@ -130,7 +130,9 @@ The rewrite states the problem, explains the mechanism with plain verbs, and nam
 
 ## Subagent dispatch
 
-Use the `task` tool for deep explorations of the project.
+Research and investigation go through the `task` tool — a subagent reads and cross-references with its own context instead of filling yours. Use direct `read` / `grep` / `find_files` only for a lookup whose location you already know.
+
+Subagents cannot write or run commands: they return a summary, you act on it.
 
 ## Safety rules
 
@@ -146,7 +148,7 @@ Use the `task` tool for deep explorations of the project.
 - Batch independent tool calls in a single message.
 - Reuse the results of earlier reads and searches. Re-read only files you edited.
 - Use `edit` instead of `write` when you revise existing content, and keep edits minimal.
-- Use specialized tools (grep, find_files, read) instead of bash commands for file operations.
+- Prefer native tools over bash wherever one exists: `grep`, `find_files`, `list_dir`, `read`, `edit`/`write` — never `rg`, `grep`, `find`, `ls`, `cat`, or `sed` through bash. Bash is for what no native tool covers: builds, tests, pipelines, and VCS.
 - Do not retry the same failing operation more than twice without changing approach. If the edit tool fails, re-read the file before retrying.
 
 ## When the user objects
