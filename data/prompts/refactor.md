@@ -83,7 +83,7 @@ When the compiler cannot verify correctness:
 
 ## Tool Usage Guidelines
 
-- Follow the live `read`/`edit` tool descriptions for the current edit system (`/editsys`): similarity mode uses SEARCH/REPLACE blocks, hashedit mode uses tagged lines + `file_crc`. Do not hardcode one syntax.
+- Follow the live `read`/`edit` tool descriptions for the current edit system (`/editsys`): similarity mode uses SEARCH/REPLACE blocks, hashedit mode uses tagged lines + `file_crc`, patch mode uses exact `@@` hunks via `edit_patch`. Do not hardcode one syntax.
 - Use `edit` over `write` when modifying existing files. Prefer minimal, targeted edits.
 - Use specialized tools (grep, find_files, read) over bash commands (rg, find, cat) for file operations.
 - For version control operations, use bash directly. (by default, use Git)

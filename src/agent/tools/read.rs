@@ -48,6 +48,10 @@ impl Tool for ReadTool {
                 "Read file contents with CRC-32 tagged lines for tag-based editing. Each line is prefixed with 'N|TAG' where TAG is an 8-char hex CRC-32 of the line content. Use these tags with the edit tool for CAS-guarded edits. Defaults to first {} lines.",
                 self.max_lines
             ),
+            EditSystem::Patch => format!(
+                "Read file contents with 1-based line numbers prefixed as 'N: content'. The prefix is for reference only and is not part of the file content; do not copy it into edit_patch hunks. Defaults to first {} lines. Use offset/limit for large files.",
+                self.max_lines
+            ),
         }
     }
 
@@ -138,6 +142,17 @@ impl Tool for ReadTool {
                     .collect::<Vec<_>>()
                     .join("\n")
             }
+            EditSystem::Patch => {
+                let width = total_lines.max(1).to_string().len().max(3);
+                content
+                    .lines()
+                    .skip(start)
+                    .take(end - start)
+                    .enumerate()
+                    .map(|(i, line)| format!("{:>width$}: {}", start + i + 1, line, width = width))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
         };
 
         let info = match es {
@@ -153,7 +168,7 @@ impl Tool for ReadTool {
                     excerpt
                 )
             }
-            EditSystem::Similarity => {
+            EditSystem::Similarity | EditSystem::Patch => {
                 format!(
                     "File: {} ({} lines total, showing lines {}-{})\n\n{}",
                     path,

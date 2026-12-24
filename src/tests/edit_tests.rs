@@ -5,7 +5,7 @@
 
 use crate::agent::tools::crc::crc32_hex;
 use crate::agent::tools::set_edit_system;
-use crate::agent::tools::{EditArgs, EditOp, edit};
+use crate::agent::tools::{EditArgs, EditOp, ReadArgs, edit};
 use crate::config::types::EditSystem;
 use rig::tool::Tool;
 
@@ -1094,4 +1094,139 @@ GAMMA
         std::fs::read_to_string(tmp.path()).unwrap(),
         "ALPHA\nBETA\nGAMMA\n"
     );
+}
+
+// Documentation of the legacy similarity behavior that motivated edit_patch.
+// The strict contract is covered in edit_patch_tests.rs; similarity stays
+// intentionally unchanged as the default mode for backwards compatibility.
+#[ignore = "legacy similarity fuzzy behavior; see edit_patch_tests"]
+#[tokio::test]
+async fn test_sim_fuzzy_rejects_changed_leading_indentation() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("fuzzy_changed_indent.txt");
+    let original = "- texto inicial\n    continuación A\n    continuación B\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = sr(
+        "- texto inicial\n  continuación A\n  continuación B",
+        "- texto inicial\n  continuación A cambiada\n  continuación B",
+    );
+    let result = sim_edit(tmp.path(), &block).await;
+    let after = std::fs::read_to_string(tmp.path()).unwrap();
+    match result {
+        Ok(msg) => panic!(
+            "fuzzy edit with changed leading indentation should be rejected, got Ok({msg:?}); file after: {after:?}"
+        ),
+        Err(err) => {
+            assert!(err.contains("indentation"), "unexpected error: {err}");
+            assert!(err.contains("Block 1"), "unexpected error: {err}");
+            assert_eq!(after, original);
+        }
+    }
+}
+
+#[ignore = "legacy similarity normalized behavior; see edit_patch_tests"]
+#[tokio::test]
+async fn test_sim_normalized_rejects_changed_leading_indentation() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("normalized_changed_indent.txt");
+    let original = "line\n\tindented\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = sr("line\n    indented", "line\n    indented changed");
+    let result = sim_edit(tmp.path(), &block).await;
+    let after = std::fs::read_to_string(tmp.path()).unwrap();
+    match result {
+        Ok(msg) => panic!(
+            "normalized edit with changed leading indentation should be rejected, got Ok({msg:?}); file after: {after:?}"
+        ),
+        Err(err) => {
+            assert!(err.contains("indentation"), "unexpected error: {err}");
+            assert!(err.contains("Block 1"), "unexpected error: {err}");
+            assert_eq!(after, original);
+        }
+    }
+}
+
+// Legacy similarity error messages omit the atomic postcondition; edit_patch
+// includes it explicitly. Kept as documentation, not an active assertion.
+#[ignore = "legacy similarity error text; see edit_patch_tests"]
+#[tokio::test]
+async fn test_sim_malformed_second_block_reports_no_changes_applied() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("malformed_second_atomicity.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = [
+        "<<<<<<< SEARCH",
+        "alpha",
+        "=======",
+        "ALPHA",
+        ">>>>>>> REPLACE",
+        "",
+        "<<<<<<< SEARCH>",
+        "beta",
+        "=======",
+        "BETA",
+        ">>>>>>> REPLACE",
+    ]
+    .join("\n");
+    let err = sim_edit(tmp.path(), &block).await.unwrap_err();
+    assert!(err.contains("Block 2"), "unexpected error: {err}");
+    assert!(
+        err.to_lowercase().contains("no changes were applied"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[ignore = "legacy similarity error text; see edit_patch_tests"]
+#[tokio::test]
+async fn test_sim_second_block_not_found_reports_no_changes_applied() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("second_not_found_atomicity.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = [
+        "<<<<<<< SEARCH",
+        "alpha",
+        "=======",
+        "ALPHA",
+        ">>>>>>> REPLACE",
+        "",
+        "<<<<<<< SEARCH",
+        "missing text",
+        "=======",
+        "MISSING",
+        ">>>>>>> REPLACE",
+    ]
+    .join("\n");
+    let err = sim_edit(tmp.path(), &block).await.unwrap_err();
+    assert!(err.contains("Block 2"), "unexpected error: {err}");
+    assert!(
+        err.to_lowercase().contains("no changes were applied"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_read_patch_outputs_line_numbers() {
+    let _edit_guard = serialize_edit_system(EditSystem::Patch);
+    let tmp = TempFile::new("read_numbered.txt");
+    std::fs::write(tmp.path(), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+    let tool = crate::agent::tools::ReadTool::new(None, None, None, 2000);
+    let result = tool
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            ReadArgs {
+                path: tmp.path().into(),
+                offset: Some(2),
+                limit: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(result.contains("2: beta"), "{result}");
+    assert!(result.contains("3: gamma"), "{result}");
+    assert!(!result.contains("alpha"), "{result}");
+    assert!(!result.contains("delta"), "{result}");
 }

@@ -698,7 +698,7 @@ If running in a multi-threaded context, the state store must be protected by a m
 
 ### 15.5 zerostack Edit Tool: Validation and Encoding
 
-zerostack's `edit` tool (both `hashedit` and `similarity` modes) applies these rules before it writes anything:
+zerostack's `edit` tool (both `hashedit` and `similarity` modes) applies these rules before it writes anything. The opt-in `patch` mode uses the separate `edit_patch` tool; see [EDIT_PATCH.md](EDIT_PATCH.md) for its exact-hunk contract.
 
 - **UTF-8 only.** A file that is not valid UTF-8 is refused with a tool error, the same as the read tool. It is never decoded lossily and rewritten.
 - **Ranges are validated.** Line numbers start at 1. In a `lines` range, the tagged lines must be listed in file order. A reversed range such as `5|…` followed by `3|…` is rejected. Every resolved range must lie inside the file on UTF-8 character boundaries.

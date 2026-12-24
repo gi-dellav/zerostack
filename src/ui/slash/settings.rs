@@ -308,20 +308,34 @@ async fn handle_editsys(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resul
             ctx.renderer,
             "  /editsys hashedit     tag-based (CRC-32 line hashes)",
         );
+        write_result(
+            ctx.renderer,
+            "  /editsys patch        exact context hunks via edit_patch",
+        );
         return Ok(());
     }
     match parts[1] {
         "similarity" => {
             tools::set_edit_system(EditSystem::Similarity);
+            ctx.rebuild_agent().await;
             write_ok(ctx.renderer, "edit system: similarity (SEARCH/REPLACE)");
         }
         "hashedit" => {
             tools::set_edit_system(EditSystem::Hashedit);
+            ctx.rebuild_agent().await;
             write_ok(ctx.renderer, "edit system: hashedit (tag-based)");
+        }
+        "patch" => {
+            tools::set_edit_system(EditSystem::Patch);
+            ctx.rebuild_agent().await;
+            write_ok(
+                ctx.renderer,
+                "edit system: patch (exact hunks via edit_patch)",
+            );
         }
         _ => write_error(
             ctx.renderer,
-            format!("unknown: '{}' (similarity|hashedit)", parts[1]),
+            format!("unknown: '{}' (similarity|hashedit|patch)", parts[1]),
         ),
     }
     Ok(())

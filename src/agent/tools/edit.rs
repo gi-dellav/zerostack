@@ -768,14 +768,14 @@ impl Tool for EditTool {
 
     fn description(&self) -> String {
         match edit_system() {
-            EditSystem::Similarity => "Edit a file using aider-style SEARCH/REPLACE blocks. Each block finds exact text and replaces it. Multiple blocks in one call are applied atomically. If the search text is not an exact match, whitespace normalization and fuzzy matching are attempted as fallbacks.".to_string(),
+            EditSystem::Similarity | EditSystem::Patch => "Edit a file using aider-style SEARCH/REPLACE blocks. Each block finds exact text and replaces it. Multiple blocks in one call are applied atomically. If the search text is not an exact match, whitespace normalization and fuzzy matching are attempted as fallbacks.".to_string(),
             EditSystem::Hashedit => "Edit a file using tag-based line references. Copy tagged lines from read output. Edit is CAS-guarded via file-level CRC-32 hash. All edits in one call are applied atomically.".to_string(),
         }
     }
 
     fn parameters(&self) -> serde_json::Value {
         match edit_system() {
-            EditSystem::Similarity => serde_json::json!({
+            EditSystem::Similarity | EditSystem::Patch => serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path to the file (relative or absolute)" },

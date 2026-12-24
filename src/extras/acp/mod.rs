@@ -348,7 +348,7 @@ fn session_info(session: &Session, fallback_cwd: &Path) -> SessionInfo {
 fn tool_kind(tool: &str) -> ToolKind {
     match tool {
         "read" => ToolKind::Read,
-        "write" | "edit" => ToolKind::Edit,
+        "write" | "edit" | "edit_patch" => ToolKind::Edit,
         "bash" => ToolKind::Execute,
         "grep" | "find_files" | "list_dir" => ToolKind::Search,
         "todo" => ToolKind::Think,
@@ -2542,6 +2542,7 @@ mod tests {
     fn tool_kinds_match_the_tool_names() {
         assert_eq!(tool_kind("read"), ToolKind::Read);
         assert_eq!(tool_kind("edit"), ToolKind::Edit);
+        assert_eq!(tool_kind("edit_patch"), ToolKind::Edit);
         assert_eq!(tool_kind("bash"), ToolKind::Execute);
         assert_eq!(tool_kind("grep"), ToolKind::Search);
         assert_eq!(tool_kind("todo"), ToolKind::Think);

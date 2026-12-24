@@ -197,7 +197,7 @@ Accepted top-level keys:
 | `always_show_welcome`     | boolean | Always show the welcome banner on startup, bypassing the one-shot marker file. Default: `false`.                                                                               |
 | `auto-update-prompts`     | boolean | When `true`, update prompt files that changed in the new version without asking. When `false`, never update. When unset, asks interactively. Nothing happens when the installed prompts already match the embedded defaults. |
 | `auto-update-themes`      | boolean | When `true`, update theme files that changed in the new version without asking. When `false`, never update. When unset, asks interactively. Nothing happens when the installed themes already match the embedded defaults. |
-| `edit_system`             | string  | Edit system mode: `"similarity"` (SEARCH/REPLACE with fuzzy matching, default) or `"hashedit"` (CRC-32 tag-based CAS edits). See Edit System Modes below.                     |
+| `edit_system`             | string  | Edit system mode: `"similarity"` (SEARCH/REPLACE with fuzzy matching, default), `"hashedit"` (CRC-32 tag-based CAS edits), or `"patch"` (exact context hunks via `edit_patch`). See Edit System Modes below. |
 | `custom_providers`        | object  | Map of provider aliases to `{ "provider_type", "base_url", "api_key_env", "api_style", "headers", "danger_accept_invalid_certs", "timeout_secs" }`. `provider_type` must resolve to a built-in provider type other than `chatgpt`; `api_key_env` is optional (without it, the key comes only from `api_keys["<alias>"]`, never from the built-in provider's env var or `api_keys` entry; with no such entry the provider is keyless and gets an empty key). For OpenAI providers, `api_style` selects `"responses"` or `"completions"`, `headers` sets custom HTTP headers (values support `${ENV_VAR}` expansion), and `timeout_secs` sets a whole-request deadline (leave unset to let long streamed replies run). `danger_accept_invalid_certs` disables TLS verification. See the OpenAI API styles section below. |
 | `permission`              | object  | Permission rules using glob patterns; see the permission config notes below.                                |
 | `permission-regex`        | object  | Same structure as `permission` but patterns are interpreted as regex instead of glob.                       |
@@ -1239,7 +1239,7 @@ contains special characters like `*` or `/`.
 
 ## Edit System Modes
 
-zerostack supports two edit systems, selectable via `edit_system` config key,
+zerostack supports three edit systems, selectable via `edit_system` config key,
 `--edit-system` CLI flag, or `/editsys` slash command:
 
 ### `similarity` (default)
@@ -1276,9 +1276,26 @@ Key advantages:
 edit_system = "hashedit"
 ```
 
-Switching between modes is immediate and does not require agent restart.
-The `/editsys` `similarity` and `/editsys` `hashedit` slash commands
-provide the same functionality at runtime.
+### `patch` (opt-in)
+
+Exact context-based editing via the `edit_patch` tool. The agent sends one or
+more `@@` hunks whose lines are prefixed with ` ` (context), `-` (remove) or
+`+` (add). Context and removed lines must match the original file exactly,
+including whitespace and indentation; there is no fuzzy matching. All hunks
+are validated against the original snapshot, must match uniquely without
+overlapping, and are applied atomically. `dry_run: true` validates and returns
+the diff without writing. In this mode `read` prefixes lines with `N: ` for
+reference and the tool descriptions instruct the agent not to copy that
+prefix into patches. See [EDIT_PATCH.md](EDIT_PATCH.md) for the full contract.
+
+```
+edit_system = "patch"
+```
+
+The default remains `similarity`; patch mode must be enabled explicitly by
+config, CLI flag, or `/editsys patch`. Switching modes in a session rebuilds
+the agent immediately; the `/editsys` `similarity`, `/editsys` `hashedit` and
+`/editsys` `patch` commands provide the same functionality at runtime.
 
 ## Prompt directives
 

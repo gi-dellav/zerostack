@@ -105,6 +105,7 @@ pub enum EditSystem {
     #[default]
     Similarity,
     Hashedit,
+    Patch,
 }
 
 impl std::fmt::Display for EditSystem {
@@ -112,6 +113,7 @@ impl std::fmt::Display for EditSystem {
         match self {
             EditSystem::Similarity => write!(f, "similarity"),
             EditSystem::Hashedit => write!(f, "hashedit"),
+            EditSystem::Patch => write!(f, "patch"),
         }
     }
 }
@@ -122,8 +124,9 @@ impl std::str::FromStr for EditSystem {
         match s {
             "similarity" => Ok(EditSystem::Similarity),
             "hashedit" => Ok(EditSystem::Hashedit),
+            "patch" => Ok(EditSystem::Patch),
             _ => Err(format!(
-                "unknown edit system '{}' (valid: similarity, hashedit)",
+                "unknown edit system '{}' (valid: similarity, hashedit, patch)",
                 s
             )),
         }
