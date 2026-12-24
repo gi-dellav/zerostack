@@ -2,6 +2,7 @@
 
 mod agent;
 mod auth;
+mod chatgpt;
 mod cli;
 mod config;
 mod context;
@@ -61,6 +62,13 @@ async fn run() -> anyhow::Result<()> {
     if cli.print_config {
         print::print_config(&cli, &cfg);
         return Ok(());
+    }
+
+    if let Some(provider) = &cli.login {
+        return chatgpt::login_command(provider, cli.device_code).await;
+    }
+    if let Some(provider) = &cli.logout {
+        return chatgpt::logout_command(provider).await;
     }
 
     if cli.setup {

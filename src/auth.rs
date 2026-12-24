@@ -11,6 +11,8 @@ pub enum ProviderKind {
     Ollama,
     OpencodeZen,
     OpencodeGo,
+    /// ChatGPT subscription sign-in (see `crate::chatgpt`).
+    ChatGpt,
 }
 
 impl ProviderKind {
@@ -23,8 +25,15 @@ impl ProviderKind {
             "ollama" => Some(Self::Ollama),
             "opencode-zen" => Some(Self::OpencodeZen),
             "opencode-go" => Some(Self::OpencodeGo),
+            "chatgpt" => Some(Self::ChatGpt),
             _ => None,
         }
+    }
+
+    /// The kind `name` gives a custom provider. ChatGPT is not one: its
+    /// endpoint and credential are fixed.
+    pub fn custom_type(name: &str) -> Option<Self> {
+        Self::from_name(name).filter(|kind| *kind != Self::ChatGpt)
     }
 
     /// Canonical slug — matches [`Self::from_name`] keys and config `api_keys`.
@@ -37,6 +46,7 @@ impl ProviderKind {
             Self::Ollama => "ollama",
             Self::OpencodeZen => "opencode-zen",
             Self::OpencodeGo => "opencode-go",
+            Self::ChatGpt => "chatgpt",
         }
     }
 
@@ -50,6 +60,7 @@ impl ProviderKind {
             Self::OpenRouter => "OPENROUTER_API_KEY",
             // One key covers both the Zen and Go catalogs.
             Self::OpencodeZen | Self::OpencodeGo => "OPENCODE_API_KEY",
+            Self::ChatGpt => "", // signs in, takes no key
         }
     }
 }
@@ -108,6 +119,16 @@ impl AuthResolver {
         &self,
         get_env: F,
     ) -> anyhow::Result<String> {
+        // ChatGPT uses its stored sign-in; no key is ever sent for it.
+        if self.provider_kind == ProviderKind::ChatGpt {
+            if self.cli_key.is_some() {
+                anyhow::bail!(
+                    "--api-key does not work with the chatgpt provider; run `zerostack --login chatgpt` instead."
+                );
+            }
+            return Ok(String::new());
+        }
+
         // Priority 1: CLI argument
         if let Some(ref key) = self.cli_key {
             tracing::warn!(
@@ -182,10 +203,11 @@ impl AuthResolver {
     /// Callers pass the provider name they resolved for every provider; a name
     /// that is itself a built-in provider name (`openai`, `google`, ...) is the
     /// built-in provider (or a custom entry overriding it under the same
-    /// name), so it keeps the built-in env var and slug.
+    /// name), so it keeps the built-in env var and slug. `chatgpt` has no key
+    /// of its own, so an entry under that name is a custom provider.
     fn custom_name(&self) -> Option<&str> {
         self.custom_provider_name
             .as_deref()
-            .filter(|n| ProviderKind::from_name(n).is_none())
+            .filter(|n| ProviderKind::custom_type(n).is_none())
     }
 }

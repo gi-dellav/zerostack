@@ -19,6 +19,8 @@ mod btw_tests;
 #[cfg(test)]
 mod chain_tests;
 #[cfg(test)]
+mod chatgpt_tests;
+#[cfg(test)]
 mod checker_tests;
 #[cfg(test)]
 mod cli_custom_flags_tests;

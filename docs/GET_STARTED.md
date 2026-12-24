@@ -49,12 +49,13 @@ While we showed OpenRouter, you can set up all mainstream provider, local infere
 
 You can just set the matching env var with :
 
-| Provider   | Env var               |
-| ---------- | --------------------- |
-| OpenAI     | `OPENAI_API_KEY`      |
-| Anthropic  | `ANTHROPIC_API_KEY`   |
-| Gemini     | `GEMINI_API_KEY`      |
-| Ollama     | (none — local)        |
+| Provider   | Env var                                        |
+| ---------- | ---------------------------------------------- |
+| OpenAI     | `OPENAI_API_KEY`                               |
+| ChatGPT    | (none: run `zerostack --login chatgpt` instead) |
+| Anthropic  | `ANTHROPIC_API_KEY`                            |
+| Gemini     | `GEMINI_API_KEY`                               |
+| Ollama     | (none — local)                                 |
 
 Then, you can change your configuration file (`$XDG_DATA_HOME/zerostack/config.toml`, which defaults to `~/.local/share/zerostack/config.toml`, on Linux/WSL, or `~/Library/Application Support/zerostack/` on macOS, unless overridden by `$ZS_CONFIG_DIR` or an existing `$XDG_CONFIG_HOME/zerostack/` file, which defaults to `~/.config/zerostack/` — see [CONFIG.md](CONFIG.md) for the full precedence) by adding `provider = [provider_name]` in order to change your default provider.
 
