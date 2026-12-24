@@ -160,15 +160,17 @@ impl SessionState {
         })
     }
 
+    /// `finish_turn_with_metrics` without token metrics.
+    #[cfg(test)]
+    fn finish_turn(&mut self, turn_id: u64, response: Option<&str>) {
+        self.finish_turn_with_metrics(turn_id, response, 0);
+    }
+
     /// End turn `turn_id`. With a non-empty `response` the turn is kept and
     /// the answer recorded; otherwise (cancel, error, empty answer) the user
     /// message is rolled back, so the next prompt does not follow an
     /// unanswered user message — providers reject two in a row. A stale id
     /// (the session was closed and reloaded meanwhile) is ignored.
-    fn finish_turn(&mut self, turn_id: u64, response: Option<&str>) {
-        self.finish_turn_with_metrics(turn_id, response, 0);
-    }
-
     fn finish_turn_with_metrics(
         &mut self,
         turn_id: u64,
