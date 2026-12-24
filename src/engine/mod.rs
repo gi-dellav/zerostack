@@ -1442,15 +1442,30 @@ impl Engine {
                         crate::agent::tools::set_edit_system(
                             crate::config::types::EditSystem::Similarity,
                         );
+                        let model_id = self.session.model.to_string();
+                        self.rebuild_agent(&model_id).await;
                         sink.write_ok("edit system: similarity (SEARCH/REPLACE)");
                     }
                     "hashedit" => {
                         crate::agent::tools::set_edit_system(
                             crate::config::types::EditSystem::Hashedit,
                         );
+                        let model_id = self.session.model.to_string();
+                        self.rebuild_agent(&model_id).await;
                         sink.write_ok("edit system: hashedit (tag-based)");
                     }
-                    _ => sink.write_error(format!("unknown: '{}' (similarity|hashedit)", parts[1])),
+                    "patch" => {
+                        crate::agent::tools::set_edit_system(
+                            crate::config::types::EditSystem::Patch,
+                        );
+                        let model_id = self.session.model.to_string();
+                        self.rebuild_agent(&model_id).await;
+                        sink.write_ok("edit system: patch (exact hunks via edit_patch)");
+                    }
+                    _ => sink.write_error(format!(
+                        "unknown: '{}' (similarity|hashedit|patch)",
+                        parts[1]
+                    )),
                 }
                 Ok(SlashFlow::Done)
             }

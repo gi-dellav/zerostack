@@ -33,6 +33,8 @@ mod convert_history_tests;
 #[cfg(test)]
 mod crc_tests;
 #[cfg(test)]
+mod edit_patch_tests;
+#[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
 mod engine_tests;

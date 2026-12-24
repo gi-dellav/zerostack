@@ -233,7 +233,7 @@ pub struct Cli {
 
     #[arg(
         long = "edit-system",
-        help = "Edit system (similarity or hashedit). Default: similarity"
+        help = "Edit system (similarity, hashedit or patch). Default: similarity"
     )]
     pub edit_system: Option<String>,
 

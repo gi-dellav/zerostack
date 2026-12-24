@@ -1,6 +1,7 @@
 pub(crate) mod bash;
 pub(crate) mod crc;
 pub(crate) mod edit;
+pub(crate) mod edit_patch;
 pub(crate) mod find_files;
 pub(crate) mod grep;
 pub(crate) mod list_dir;
@@ -97,6 +98,7 @@ pub(crate) fn untrack_read_path(path: &str) {
 
 pub use bash::BashTool;
 pub use edit::EditTool;
+pub use edit_patch::EditPatchTool;
 pub use find_files::FindFilesTool;
 pub use grep::GrepTool;
 pub use list_dir::ListDirTool;
@@ -156,6 +158,14 @@ pub struct EditArgs {
     pub file_crc: Option<String>,
     #[serde(default)]
     pub edits: Option<Vec<EditOp>>,
+}
+
+#[derive(Deserialize)]
+pub struct EditPatchArgs {
+    pub path: String,
+    pub patch: String,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Clone)]

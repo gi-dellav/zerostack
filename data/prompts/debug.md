@@ -87,7 +87,7 @@ When web search MCP tools (Exa, Context7, Grep.app) are available:
 
 ## Tool Usage Guidelines
 
-- Follow the live `read`/`edit` tool descriptions for the current edit system (`/editsys`): similarity mode uses SEARCH/REPLACE blocks, hashedit mode uses tagged lines + `file_crc`. Do not hardcode one syntax.
+- Follow the live `read`/`edit` tool descriptions for the current edit system (`/editsys`): similarity mode uses SEARCH/REPLACE blocks, hashedit mode uses tagged lines + `file_crc`, patch mode uses exact `@@` hunks via `edit_patch`. Do not hardcode one syntax.
 - Batch independent tool calls in a single message for parallel execution.
 - Use `edit` over `write` when modifying existing files. Prefer minimal, targeted edits.
 - Use specialized tools (grep, find_files, read) over bash commands (rg, find, cat) for file operations.
