@@ -507,7 +507,13 @@ impl Renderer {
         let (_, rows) = self.terminal_size();
         let new_height = self.input_visible_height(input_line, rows);
         self.clear_shrunk_rows(self.prev_input_height, new_height)?;
+        let changed = new_height != self.prev_input_height;
         self.prev_input_height = new_height;
+        if changed {
+            // The chat viewport's height changed with the input's: keep the
+            // scroll position inside the new bounds.
+            self.clamp_scroll_offset();
+        }
         Ok(())
     }
 
@@ -743,6 +749,12 @@ impl Renderer {
                 .collect()
         };
         let total = base.len() + partial_entries.len();
+        // The visible height may have changed since the offset was set (input
+        // box grew, terminal shrank): never scroll past the top.
+        let max_offset = total.saturating_sub(visible);
+        if self.scroll_offset > max_offset {
+            self.scroll_offset = max_offset;
+        }
         write!(self.backend, "{}", Hide)?;
 
         let auto_scroll = self.scroll_offset == 0;
@@ -830,7 +842,12 @@ impl Renderer {
 
         if self.scroll_offset > 0 {
             let pct = if total > visible {
-                ((total - self.scroll_offset - visible) * 100 / (total - visible)).min(100)
+                (total
+                    .saturating_sub(self.scroll_offset)
+                    .saturating_sub(visible)
+                    * 100
+                    / (total - visible))
+                    .min(100)
             } else {
                 0
             };
@@ -909,11 +926,35 @@ impl Renderer {
 
     pub fn resize(&mut self) {
         self.chat_dirty = true;
+        self.clamp_scroll_offset();
+    }
+
+    /// Pull `scroll_offset` back inside `0..=buffer_len - visible`. The
+    /// visible height shrinks/grows with the terminal and the input box, so
+    /// an offset that was valid before can point past the top of the buffer.
+    pub(crate) fn clamp_scroll_offset(&mut self) {
+        if self.scroll_offset == 0 {
+            return;
+        }
         let visible = self.visible_lines();
         let max_offset = self.buffer_len().saturating_sub(visible);
         if self.scroll_offset > max_offset {
             self.scroll_offset = max_offset;
+            self.chat_dirty = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Test hook: force a raw scroll offset, bypassing the clamping scroll
+    /// methods, to exercise the renderer's own bounds handling.
+    #[cfg(test)]
+    pub(crate) fn set_scroll_offset_for_test(&mut self, offset: usize) {
+        self.scroll_offset = offset;
+        self.chat_dirty = true;
     }
 
     fn clear_shrunk_rows(&mut self, old_height: usize, new_height: usize) -> io::Result<()> {
@@ -1233,7 +1274,7 @@ impl Renderer {
                 write!(self.backend, "{}", ResetColor)?;
             }
 
-            let sep_below = rows.saturating_sub(reserve - 1);
+            let sep_below = rows.saturating_sub(reserve.saturating_sub(1));
             if sep_below < rows.saturating_sub(1) {
                 self.draw_separator(sep_below, cols)?;
             }
@@ -1408,7 +1449,8 @@ impl Renderer {
             .skip(first_visible)
             .take(visible_line_count)
         {
-            let render_row = (rows.saturating_sub(reserve) - visible_line_count as u16 + 1)
+            let render_row = (rows.saturating_sub(reserve) + 1)
+                .saturating_sub(visible_line_count as u16)
                 + (i - first_visible) as u16;
             self.exec(MoveTo(0, render_row))?;
 
@@ -1468,7 +1510,8 @@ impl Renderer {
         let cursor_render_idx = cursor_line
             .saturating_sub(first_visible)
             .min(visible_line_count.saturating_sub(1));
-        let cursor_row = (rows.saturating_sub(reserve) - visible_line_count as u16 + 1)
+        let cursor_row = (rows.saturating_sub(reserve) + 1)
+            .saturating_sub(visible_line_count as u16)
             + cursor_render_idx as u16;
         let cursor_x = (prompt_width + cursor_display_col.saturating_sub(h_scroll)) as u16;
         self.exec(MoveTo(cursor_x, cursor_row))?;

@@ -1,6 +1,7 @@
 use crate::agent::builder::dynamic_tool;
 use crate::agent::tools;
 use crate::extras::subagents::prompt;
+use crate::permission::checker::PermCheck;
 use crate::provider::AnyModel;
 use rig::DynModel;
 use rig::agent::{Agent, AgentBuilder};
@@ -21,9 +22,51 @@ pub(crate) fn subagent_memory_tools() -> Vec<DynamicTool> {
     ]
 }
 
+/// The read-only tool set of an explore subagent.
+///
+/// Every tool shares the parent's permission checker, so deny rules, path
+/// rules, the outside-the-project Ask and the current security mode apply
+/// exactly as they do to the main agent. No ask channel is passed: subagents
+/// run unattended and in parallel, so an `Ask` verdict is treated as a deny
+/// (the tool returns a "needs user approval" error the subagent can report
+/// back) instead of interleaving approval prompts from several subagents.
+pub(crate) fn subagent_file_tools(
+    permission: Option<PermCheck>,
+    max_text_file_size: u64,
+    max_read_lines: u64,
+    max_grep_results: u64,
+    max_find_results: u64,
+    max_list_dir_entries: Option<u64>,
+) -> Vec<DynamicTool> {
+    vec![
+        dynamic_tool(tools::ReadTool::new(
+            permission.clone(),
+            None,
+            Some(max_text_file_size),
+            max_read_lines,
+        )),
+        dynamic_tool(tools::GrepTool::new(
+            permission.clone(),
+            None,
+            max_grep_results,
+        )),
+        dynamic_tool(tools::FindFilesTool::new(
+            permission.clone(),
+            None,
+            max_find_results,
+        )),
+        dynamic_tool(tools::ListDirTool::new(
+            permission,
+            None,
+            max_list_dir_entries,
+        )),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_explore_agent_inner(
     model: DynModel<Completion>,
+    permission: Option<PermCheck>,
     max_turns: usize,
     max_text_file_size: u64,
     max_read_lines: u64,
@@ -49,17 +92,14 @@ fn build_explore_agent_inner(
         preamble.push_str(&s);
     }
 
-    let tools: Vec<DynamicTool> = vec![
-        dynamic_tool(tools::ReadTool::new(
-            None,
-            None,
-            Some(max_text_file_size),
-            max_read_lines,
-        )),
-        dynamic_tool(tools::GrepTool::new(None, None, max_grep_results)),
-        dynamic_tool(tools::FindFilesTool::new(None, None, max_find_results)),
-        dynamic_tool(tools::ListDirTool::new(None, None, max_list_dir_entries)),
-    ];
+    let tools = subagent_file_tools(
+        permission,
+        max_text_file_size,
+        max_read_lines,
+        max_grep_results,
+        max_find_results,
+        max_list_dir_entries,
+    );
     #[cfg(feature = "memory")]
     let mut tools = {
         let mut tools = tools;
@@ -101,8 +141,11 @@ fn build_explore_agent_inner(
     builder.tool_server_handle(server.run()).build()
 }
 
+/// `permission` is the parent agent's checker (`None` only for throwaway
+/// agents built to validate a model handle).
 pub(crate) async fn build_explore_agent(
     model: AnyModel,
+    permission: Option<PermCheck>,
     max_turns: usize,
     cfg: &crate::config::Config,
     #[cfg(feature = "archmd")] architecture: Option<String>,
@@ -121,6 +164,7 @@ pub(crate) async fn build_explore_agent(
     };
     build_explore_agent_inner(
         dyn_model,
+        permission,
         max_turns,
         max_text_file_size,
         max_read_lines,

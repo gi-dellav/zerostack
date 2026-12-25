@@ -89,13 +89,13 @@ fn handle_status(ctx: &mut SlashCtx<'_>) {
 
 #[cfg(feature = "memory")]
 fn handle_search(parts: &[&str], ctx: &mut SlashCtx<'_>) {
-    if parts.len() < 3 {
+    let query = memory_args(parts);
+    if query.is_empty() {
         write_error(ctx.renderer, "usage: /memory search <query>");
         return;
     }
-    let query = parts[2..].join(" ");
     let mem = Mem::open();
-    let results = mem.search(&query);
+    let results = mem.search(query);
     let rendered = results.render(4000);
     write_ok(ctx.renderer, "search results:");
     for line in rendered.lines() {
@@ -103,86 +103,156 @@ fn handle_search(parts: &[&str], ctx: &mut SlashCtx<'_>) {
     }
 }
 
+/// Valid `/memory read` sources, for usage/error hints.
 #[cfg(feature = "memory")]
-fn handle_read(parts: &[&str], ctx: &mut SlashCtx<'_>) {
-    if parts.len() < 3 {
-        write_error(ctx.renderer, "usage: /memory read <source> [name]");
-        write_result(
-            ctx.renderer,
-            "  sources: long_term, scratchpad, daily, note",
-        );
-        return;
+pub(crate) const READ_SOURCES_HINT: &str =
+    "  sources: long_term, scratchpad, daily [YYYY-MM-DD], note <name>";
+/// Valid `/memory write` targets, for usage/error hints.
+#[cfg(feature = "memory")]
+pub(crate) const WRITE_TARGETS_HINT: &str = "  targets: long_term, scratchpad, daily, note:<name>";
+
+/// The argument text after `/memory <subcommand>`. `handle_slash` splits the
+/// input with `splitn(3, ' ')`, so everything after the subcommand arrives as
+/// ONE item (`parts[2]`); every handler re-splits it here.
+#[cfg(feature = "memory")]
+pub(crate) fn memory_args<'a>(parts: &[&'a str]) -> &'a str {
+    parts[2..].first().copied().unwrap_or("").trim()
+}
+
+/// A `/memory read` request resolved to a file: `(path, label)`.
+///
+/// `args` is the text after `read`: `<source> [name]`. Errors carry the
+/// message to show the user.
+#[cfg(feature = "memory")]
+pub(crate) fn resolve_read(mem: &Mem, args: &str) -> Result<(std::path::PathBuf, String), String> {
+    let mut words = args.split_whitespace();
+    let Some(source) = words.next() else {
+        return Err("usage: /memory read <source> [name]".to_string());
+    };
+    let source = source.to_lowercase();
+    let name = words.next();
+    if words.next().is_some() {
+        return Err(format!("too many arguments for /memory read {source}"));
     }
-    let mem = Mem::open();
-    let source = parts[2].to_lowercase();
     let path = match source.as_str() {
-        "long_term" | "long" => Some(mem.memory_md()),
-        "scratchpad" => Some(mem.scratchpad()),
-        "daily" => Some(mem.daily_file(&mem.today)),
-        "note" => {
-            let name = parts.get(3);
-            name.and_then(|n| mem.note_path(n))
+        "long_term" | "long" | "scratchpad" if name.is_some() => {
+            return Err(format!("/memory read {source} takes no name"));
         }
-        _ => {
-            write_error(ctx.renderer, format!("unknown source: {source}"));
-            write_result(
-                ctx.renderer,
-                "  sources: long_term, scratchpad, daily, note",
-            );
-            None
+        "long_term" | "long" => mem.memory_md(),
+        "scratchpad" => mem.scratchpad(),
+        "daily" => {
+            let date = name.unwrap_or(&mem.today);
+            if !is_valid_date(date) {
+                return Err(format!("invalid date: {date} (expected YYYY-MM-DD)"));
+            }
+            mem.daily_file(date)
+        }
+        "note" => {
+            let Some(name) = name else {
+                return Err("usage: /memory read note <name>".to_string());
+            };
+            mem.note_path(name)
+                .ok_or_else(|| format!("invalid note name: {name}"))?
+        }
+        _ => return Err(format!("unknown source: {source}")),
+    };
+    Ok((path, source))
+}
+
+/// A `YYYY-MM-DD` calendar date. Strict, because the value is spliced into a
+/// file path (`daily/<date>.md`).
+#[cfg(feature = "memory")]
+fn is_valid_date(date: &str) -> bool {
+    date.len() == 10
+        && date.chars().all(|c| c.is_ascii_digit() || c == '-')
+        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+}
+
+/// A parsed `/memory write`: `(target, note name, content)`.
+///
+/// `args` is the text after `write`: `<target> <content>`, where the target
+/// keyword is case-insensitive and a `note:<name>` keeps the name's case.
+#[cfg(feature = "memory")]
+pub(crate) fn parse_write(args: &str) -> Result<(WriteTarget, Option<&str>, &str), String> {
+    let (target_str, content) = match args.split_once(char::is_whitespace) {
+        Some((t, c)) => (t, c.trim()),
+        None => (args, ""),
+    };
+    if target_str.is_empty() || content.is_empty() {
+        return Err("usage: /memory write <target> <content>".to_string());
+    }
+    let lower = target_str.to_lowercase();
+    let (target, name) = if lower.starts_with("note:") {
+        let name = &target_str["note:".len()..];
+        if name.is_empty() {
+            return Err("usage: /memory write note:<name> <content>".to_string());
+        }
+        (WriteTarget::Note, Some(name))
+    } else {
+        match lower.as_str() {
+            "long_term" | "long" => (WriteTarget::LongTerm, None),
+            "scratchpad" => (WriteTarget::Scratchpad, None),
+            "daily" => (WriteTarget::Daily, None),
+            _ => return Err(format!("unknown target: {lower}")),
         }
     };
-    if let Some(p) = path {
-        match std::fs::read_to_string(&p) {
-            Ok(s) => {
-                let capped: String = if s.len() > 4000 {
-                    s.chars().take(4000).collect::<String>() + "\n…[truncated]"
-                } else {
-                    s
-                };
-                write_ok(ctx.renderer, format!("{} ({source}):", p.display()));
-                for line in capped.lines() {
-                    write_result(ctx.renderer, line);
-                }
-            }
-            Err(e) => write_error(ctx.renderer, format!("read error: {e}")),
+    Ok((target, name, content))
+}
+
+/// The target of `/memory clear <scratchpad|daily>`.
+#[cfg(feature = "memory")]
+pub(crate) fn parse_clear(args: &str) -> Result<WriteTarget, String> {
+    let mut words = args.split_whitespace();
+    let target = words.next().map(str::to_lowercase);
+    if words.next().is_some() {
+        return Err("usage: /memory clear scratchpad|daily".to_string());
+    }
+    match target.as_deref() {
+        None => Err("usage: /memory clear scratchpad|daily".to_string()),
+        Some("scratchpad") => Ok(WriteTarget::Scratchpad),
+        Some("daily") => Ok(WriteTarget::Daily),
+        Some(_) => Err("clear only supports: scratchpad, daily".to_string()),
+    }
+}
+
+#[cfg(feature = "memory")]
+fn handle_read(parts: &[&str], ctx: &mut SlashCtx<'_>) {
+    let mem = Mem::open();
+    let (p, source) = match resolve_read(&mem, memory_args(parts)) {
+        Ok(found) => found,
+        Err(msg) => {
+            write_error(ctx.renderer, msg);
+            write_result(ctx.renderer, READ_SOURCES_HINT);
+            return;
         }
+    };
+    match std::fs::read_to_string(&p) {
+        Ok(s) => {
+            let capped: String = if s.len() > 4000 {
+                s.chars().take(4000).collect::<String>() + "\n…[truncated]"
+            } else {
+                s
+            };
+            write_ok(ctx.renderer, format!("{} ({source}):", p.display()));
+            for line in capped.lines() {
+                write_result(ctx.renderer, line);
+            }
+        }
+        Err(e) => write_error(ctx.renderer, format!("read error: {e}")),
     }
 }
 
 #[cfg(feature = "memory")]
 fn handle_write(parts: &[&str], ctx: &mut SlashCtx<'_>) {
-    if parts.len() < 4 {
-        write_error(ctx.renderer, "usage: /memory write <target> <content>");
-        write_result(
-            ctx.renderer,
-            "  targets: long_term, scratchpad, daily, note:<name>",
-        );
-        return;
-    }
-    let mem = Mem::open();
-    let target_str = parts[2].to_lowercase();
-    let content = parts[3..].join(" ");
-
-    let (target, name) = if let Some(note_name) = target_str.strip_prefix("note:") {
-        (WriteTarget::Note, Some(note_name))
-    } else {
-        match target_str.as_str() {
-            "long_term" | "long" => (WriteTarget::LongTerm, None),
-            "scratchpad" => (WriteTarget::Scratchpad, None),
-            "daily" => (WriteTarget::Daily, None),
-            _ => {
-                write_error(ctx.renderer, format!("unknown target: {target_str}"));
-                write_result(
-                    ctx.renderer,
-                    "  targets: long_term, scratchpad, daily, note:<name>",
-                );
-                return;
-            }
+    let (target, name, content) = match parse_write(memory_args(parts)) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            write_error(ctx.renderer, msg);
+            write_result(ctx.renderer, WRITE_TARGETS_HINT);
+            return;
         }
     };
-
-    match mem.write(target, &content, WriteMode::Append, name) {
+    match Mem::open().write(target, content, WriteMode::Append, name) {
         Ok(msg) => write_ok(ctx.renderer, msg),
         Err(e) => write_error(ctx.renderer, format!("write error: {e}")),
     }
@@ -198,7 +268,13 @@ fn handle_editor(ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
         write_error(ctx.renderer, format!("cannot create memory dir: {e}"));
         return Ok(());
     }
-    if let Err(e) = std::fs::write(&path, "") {
+    // Create the file only when missing: writing "" unconditionally would
+    // wipe the existing long-term memory before the editor even opens it.
+    if let Err(e) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         write_error(
             ctx.renderer,
             format!("cannot prepare {}: {e}", path.display()),
@@ -216,33 +292,15 @@ fn handle_editor(ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
 
 #[cfg(feature = "memory")]
 fn handle_clear(parts: &[&str], ctx: &mut SlashCtx<'_>) {
-    if parts.len() < 3 {
-        write_error(ctx.renderer, "usage: /memory clear scratchpad|daily");
-        return;
-    }
-    let mem = Mem::open();
-    let target = parts[2].to_lowercase();
-    let _path = match target.as_str() {
-        "scratchpad" => Some(mem.scratchpad()),
-        "daily" => Some(mem.daily_file(&mem.today)),
-        _ => {
-            write_error(ctx.renderer, "clear only supports: scratchpad, daily");
-            None
+    let target = match parse_clear(memory_args(parts)) {
+        Ok(target) => target,
+        Err(msg) => {
+            write_error(ctx.renderer, msg);
+            return;
         }
     };
-    if _path.is_some() {
-        match mem.write(
-            if target == "scratchpad" {
-                WriteTarget::Scratchpad
-            } else {
-                WriteTarget::Daily
-            },
-            "",
-            WriteMode::Overwrite,
-            None,
-        ) {
-            Ok(msg) => write_ok(ctx.renderer, msg),
-            Err(e) => write_error(ctx.renderer, format!("clear error: {e}")),
-        }
+    match Mem::open().write(target, "", WriteMode::Overwrite, None) {
+        Ok(msg) => write_ok(ctx.renderer, msg),
+        Err(e) => write_error(ctx.renderer, format!("clear error: {e}")),
     }
 }

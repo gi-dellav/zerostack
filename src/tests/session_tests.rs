@@ -427,3 +427,113 @@ fn adding_a_message_invalidates_the_redo_point() {
     assert!(s.rewind_undo.is_none());
     assert!(!s.redo());
 }
+
+// --- short_id ---
+
+#[test]
+fn short_id_truncates_to_eight_chars() {
+    assert_eq!(
+        crate::session::short_id("0123456789abcdef-uuid"),
+        "01234567"
+    );
+}
+
+#[test]
+fn short_id_returns_short_ids_whole() {
+    assert_eq!(crate::session::short_id(""), "");
+    assert_eq!(crate::session::short_id("abc"), "abc");
+    assert_eq!(crate::session::short_id("12345678"), "12345678");
+}
+
+#[test]
+fn short_id_never_splits_a_multibyte_char() {
+    // Byte 8 falls inside a multi-byte char; `&id[..8]` would panic.
+    assert_eq!(crate::session::short_id("aaaaaaaéééé"), "aaaaaaaé");
+    assert_eq!(crate::session::short_id("ééééééééé"), "éééééééé");
+}
+
+// --- /redo after /compress ---
+
+#[test]
+fn compress_drops_pending_rewind_restore_point() {
+    let mut s = Session::new("openai", "gpt-4", 128000, "");
+    for i in 0..6 {
+        s.add_message(MessageRole::User, &format!("msg {i}"));
+    }
+    s.rewind_to(4);
+    assert!(s.rewind_undo.is_some());
+    s.compress("summary".to_string(), 2, 0);
+    assert!(s.rewind_undo.is_none());
+    assert!(!s.redo(), "redo must not restore uncompacted history");
+    assert_eq!(s.messages.len(), 3);
+    assert_eq!(s.messages[0].content, "summary");
+}
+
+// --- import ---
+
+#[test]
+fn prepare_import_assigns_fresh_id_and_clears_allowlist() {
+    let mut s = Session::new("openai", "gpt-4", 128000, "");
+    s.id = "../../etc/evil".into();
+    s.permission_allowlist
+        .push(crate::session::PermissionAllowEntry {
+            tool: "bash".into(),
+            pattern: "*".into(),
+        });
+    s.prepare_import();
+    assert_ne!(s.id.as_str(), "../../etc/evil");
+    assert!(crate::session::storage::is_valid_session_id(&s.id));
+    assert!(s.permission_allowlist.is_empty());
+    assert_eq!(s.name.as_str(), "imported");
+
+    let mut named = Session::new("openai", "gpt-4", 128000, "keep me");
+    let old_id = named.id.clone();
+    named.prepare_import();
+    assert_ne!(named.id, old_id, "import never reuses the file's id");
+    assert_eq!(named.name.as_str(), "keep me");
+}
+
+// --- resume provider/model reconciliation ---
+
+fn resumed_and_fresh() -> (Session, Session) {
+    let mut resumed = Session::new("anthropic", "claude-x", 200_000, "old");
+    resumed.input_token_cost = 3.0;
+    resumed.output_token_cost = 15.0;
+    let mut fresh = Session::new("openrouter", "deepseek/v4", 128_000, "");
+    fresh.input_token_cost = 0.4;
+    fresh.output_token_cost = 0.8;
+    (resumed, fresh)
+}
+
+#[test]
+fn reconcile_resume_keeps_session_provider_without_cli_flags() {
+    let (mut resumed, fresh) = resumed_and_fresh();
+    let (p, m) = resumed.reconcile_resume(&fresh, false);
+    assert_eq!((p.as_str(), m.as_str()), ("anthropic", "claude-x"));
+    assert_eq!(resumed.provider.as_str(), "anthropic");
+    assert_eq!(resumed.model.as_str(), "claude-x");
+    assert_eq!(resumed.input_token_cost, 3.0);
+    assert_eq!(resumed.context_window, 200_000);
+}
+
+#[test]
+fn reconcile_resume_explicit_cli_wins_and_updates_session() {
+    let (mut resumed, fresh) = resumed_and_fresh();
+    let (p, m) = resumed.reconcile_resume(&fresh, true);
+    assert_eq!((p.as_str(), m.as_str()), ("openrouter", "deepseek/v4"));
+    assert_eq!(resumed.provider.as_str(), "openrouter");
+    assert_eq!(resumed.model.as_str(), "deepseek/v4");
+    assert_eq!(resumed.input_token_cost, 0.4);
+    assert_eq!(resumed.output_token_cost, 0.8);
+    assert_eq!(resumed.context_window, 128_000);
+    // History is untouched.
+    assert_eq!(resumed.name.as_str(), "old");
+}
+
+#[test]
+fn reconcile_resume_empty_provider_falls_back_to_startup_choice() {
+    let (mut resumed, fresh) = resumed_and_fresh();
+    resumed.provider = "".into();
+    let (p, _) = resumed.reconcile_resume(&fresh, false);
+    assert_eq!(p.as_str(), "openrouter");
+}

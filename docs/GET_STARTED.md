@@ -49,14 +49,15 @@ While we showed OpenRouter, you can set up all mainstream provider, local infere
 
 You can just set the matching env var with :
 
-| Provider   | Env var               |
-| ---------- | --------------------- |
-| OpenAI     | `OPENAI_API_KEY`      |
-| Anthropic  | `ANTHROPIC_API_KEY`   |
-| Gemini     | `GEMINI_API_KEY`      |
-| Ollama     | (none — local)        |
+| Provider   | Env var                                        |
+| ---------- | ---------------------------------------------- |
+| OpenAI     | `OPENAI_API_KEY`                               |
+| ChatGPT    | (none: run `zerostack --login chatgpt` instead) |
+| Anthropic  | `ANTHROPIC_API_KEY`                            |
+| Gemini     | `GEMINI_API_KEY`                               |
+| Ollama     | (none — local)                                 |
 
-Then, you can change your configuration file (`~/.local/share/zerostack/config.toml` on Linux/WSL or `~/Library/Application Support/zerostack/` on macOS, unless overridden by `$ZS_CONFIG_DIR` or an existing `~/.config/zerostack/` file — see [CONFIG.md](CONFIG.md) for the full precedence) by adding `provider = [provider_name]` in order to change your default provider.
+Then, you can change your configuration file (`$XDG_DATA_HOME/zerostack/config.toml`, which defaults to `~/.local/share/zerostack/config.toml`, on Linux/WSL, or `~/Library/Application Support/zerostack/` on macOS, unless overridden by `$ZS_CONFIG_DIR` or an existing `$XDG_CONFIG_HOME/zerostack/` file, which defaults to `~/.config/zerostack/` — see [CONFIG.md](CONFIG.md) for the full precedence) by adding `provider = [provider_name]` in order to change your default provider.
 
 If you are using a provider that's not your default one, use the `--provider` CLI flag:
 
@@ -130,7 +131,7 @@ Prompts change *how* the agent behaves. Type `.` at the start of a message to on
 This is the short list; run `/prompt` in the agent (or see the root
 [README](https://github.com/gi-dellav/zerostack#prompts-system)) for the full set of built-in prompts,
 including `frontend-design`, `review-security`, `simplify`, `write-prompt`,
-`autoconfig`, `orchestrator`, and `write-text`.
+`tutor`, `autoconfig`, `orchestrator`, and `write-text`.
 
 ## 3. Autoconfig
 
@@ -146,7 +147,7 @@ Here is some keybindings to speed up your coding experience:
 | `Ctrl+G` | Open input in `$EDITOR` |
 | `Ctrl+H` | Launches `lazygit` (disable with `--disable-lazygit`)
 | `Ctrl+S` | Force-save session |
-| `Ctrl+C` | Interrupt the agent |
+| `Ctrl+C` | Interrupt the agent; when idle, clear the input (quit if it is already empty) |
 | `PgUp` / `PgDn` | Scroll chat |
 | `Home` / `End` | Jump to top/bottom |
 
@@ -157,9 +158,11 @@ If you want to use zerostack from scripts, from other programs, or if you just w
 | Flag | Action |
 | ---- | ------ |
 | `-p <msg>` | Sends a message |
-| `-c` | Continues from last open session |
+| `-c` | Continues from last open session (warns and starts a new one if none is found) |
 | `--name <name>` | Set a name for the new session |
 | `--session <id-or-name>` | Load session by ID prefix or name |
+
+A resumed session (`-c` or `--session`, in the TUI and with `-p`) keeps the provider and model it was using; startup fails with a clear error if that provider is no longer configured. Passing `--provider`, `--model` or `--quick-model` explicitly overrides them and the session continues with the new provider/model.
 | `--read-only` | Only reads files |
 | `--yolo` | No limitations given to the agent |
 | `--sandbox` | Run the agent inside a sandbox (Experimental) |

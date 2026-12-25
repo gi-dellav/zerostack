@@ -96,12 +96,12 @@ editing in a known location, grepping for a literal you will act on immediately.
                 cfg.max_turns,
                 cfg.config.clone(),
             )
-        });
+        })?;
 
         let subagent_event_tx = clone_subagent_event_tx();
 
         #[cfg(feature = "archmd")]
-        let architecture = with_config(|cfg| cfg.architecture.clone());
+        let architecture = with_config(|cfg| cfg.architecture.clone())?;
         #[cfg(not(feature = "archmd"))]
         let architecture: Option<String> = None;
 
@@ -117,6 +117,7 @@ editing in a known location, grepping for a literal you will act on immediately.
             let event_tx = subagent_event_tx.clone();
             let architecture = architecture.clone();
             let config = config.clone();
+            let permission = self.permission.clone();
             let join_handle = tokio::spawn(async move {
                 #[cfg(feature = "hooks")]
                 let prompt_text =
@@ -124,8 +125,14 @@ editing in a known location, grepping for a literal you will act on immediately.
                         Some(extra) => format!("{extra}\n\n{prompt_text}"),
                         None => prompt_text,
                     };
-                let agent =
-                    builder::build_explore_agent(model, max_turns, &config, architecture).await;
+                let agent = builder::build_explore_agent(
+                    model,
+                    permission,
+                    max_turns,
+                    &config,
+                    architecture,
+                )
+                .await;
                 let result = tokio::time::timeout(
                     SUBAGENT_TIMEOUT,
                     crate::agent::runner::run_subagent(

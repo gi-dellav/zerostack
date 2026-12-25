@@ -8,20 +8,24 @@ zerostack reads an optional config file. It supports TOML, YAML and JSON
 formats. The file is resolved by priority:
 
 - If `ZS_CONFIG_DIR` is set: `$ZS_CONFIG_DIR/config.toml` (preferred), `config.yaml`/`config.yml`, or `config.json`
-- Otherwise: `~/.config/zerostack/config.toml` (preferred), `config.yaml`/`.yml`, or `config.json`
-- Otherwise: `~/.local/share/zerostack/config.toml` (preferred), `config.yaml`/`.yml`, or `config.json`
+- Otherwise: `$XDG_CONFIG_HOME/zerostack/config.toml` (preferred), `config.yaml`/`.yml`, or `config.json`
+- Otherwise: `$XDG_DATA_HOME/zerostack/config.toml` (preferred), `config.yaml`/`.yml`, or `config.json`
 
-If a `config.toml` exists at a higher priority, it is used. If none exists
-at any priority, a default `config.toml` is created in the lowest-priority
-directory (`~/.local/share/zerostack/`). On macOS the XDG config path above
-resolves to `~/Library/Application Support/zerostack/`.
+When unset, `$XDG_CONFIG_HOME` defaults to `~/.config` and `$XDG_DATA_HOME`
+to `~/.local/share`. If a `config.toml` exists at a higher priority, it is
+used. If none exists at any priority, a default `config.toml` is created in
+the lowest-priority directory (`$XDG_DATA_HOME/zerostack/`). On macOS both
+XDG paths resolve to `~/Library/Application Support/zerostack/`.
 
 **Project-local override**: if `.zerostack/config.toml` exists in the
 current working directory, it is merged over the global config at startup.
 Any subset of keys may be set — tables (e.g. `mcp_servers`, `quick_models`,
 `api_keys`) merge per key, scalars and arrays replace the global value, and
 keys absent from the local file keep their global values. A startup note is
-printed whenever an override is applied.
+printed whenever an override is applied. The override is never written back:
+`zerostack --setup` and the first-startup MCP prompt save only the values you
+change there to the global file, so project-local keys and `--mcp` CLI servers
+stay out of it.
 
 ```toml
 # .zerostack/config.toml
@@ -42,7 +46,7 @@ overriding earlier ones for same-named files:
 
 **Prompts** (priority low to high):
 1. Embedded at compile time
-2. `~/.local/share/zerostack/prompts/` (global, user-level)
+2. `$XDG_DATA_HOME/zerostack/prompts/` (global, user-level; `~/.local/share/zerostack/prompts/` by default)
 3. `prompts/` (project-local, relative to CWD)
 4. `.zerostack/prompts/` (project-level config)
 5. `--prompts-dir <path>` / `ZS_PROMPTS_DIR` (CLI, highest priority; repeatable, last wins)
@@ -55,12 +59,13 @@ so the env's last entry wins overall.
 
 **Themes** (priority low to high):
 1. Embedded at compile time
-2. `~/.local/share/zerostack/themes/` (global, user-level)
+2. `$XDG_DATA_HOME/zerostack/themes/` (global, user-level; `~/.local/share/zerostack/themes/` by default)
 3. `themes/` (project-local, relative to CWD)
 
 If `ZS_CONFIG_DIR` is set, it overrides the data directory for the config file
-location only (prompts and themes still use `ZS_DATA_DIR` / the default data
-dir). Set `ZS_CONFIG_DIR` when you want the config in a separate path from the
+and config-adjacent files (`SUFFIX.md`, global `AGENTS.md`/`ARCHITECTURE.md`,
+and memory); prompts and themes still use `ZS_DATA_DIR` / the default data
+dir. Set `ZS_CONFIG_DIR` when you want the config in a separate path from the
 data files.
 
 All config keys are optional. CLI flags and their environment-backed values
@@ -172,7 +177,7 @@ Accepted top-level keys:
 
 | Key                       | Type    | Description                                                                                                                                                                 |
 | ------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `provider`                | string  | Provider name. Built-ins are `openrouter`, `openai`, `anthropic`, `gemini`/`google`, `ollama`, `opencode-zen`, and `opencode-go`; custom provider aliases are also accepted. Default: `openrouter`. |
+| `provider`                | string  | Provider name. Built-ins are `openrouter`, `openai`, `chatgpt` (ChatGPT subscription sign-in, see [PROVIDERS.md](PROVIDERS.md#chatgpt-subscription)), `anthropic`, `gemini`/`google`, `ollama`, `opencode-zen`, and `opencode-go`; custom provider aliases are also accepted. Default: `openrouter`. |
 | `model`                   | string  | Model name. Default: `deepseek/deepseek-v4-flash`.                                                                                                                          |
 | `max_tokens`              | integer | Maximum response tokens. Default: `16384`.                                                                                                                                  |
 | `max_agent_turns`         | integer | Maximum agent turns per response. Default: `200`.                                                                                                                           |
@@ -184,15 +189,16 @@ Accepted top-level keys:
 | `reserve_tokens`          | integer | Tokens to reserve before compaction is triggered. When unset globally, falls back to the active quick model's `reserve_tokens` field, then to the hardcoded default of `8192`.                                                                                                         |
 | `keep_recent_tokens`      | integer | Approximate recent-token budget kept verbatim during compaction. Default: `10000`.                                                                                          |
 | `max_text_file_size`      | integer | Maximum allowed file size in bytes for read/write tool operations. Default: `1048576` (1 MB).                                                                               |
-| `deny_repeated_reads`     | boolean | Block repeated reads of the same file section within a session until the file is edited or written. Default: `true`. Set to `false` to allow re-reading.                     |
+| `bash_timeout_secs`       | integer | Timeout in seconds for bash tool calls that do not pass their own `timeout`. On expiry the command's whole process group is killed (other bash calls running at the same time are not affected) and the model is told the command timed out. `0` disables the default timeout. Default: `600`. Each of a command's stdout and stderr is also capped at 10 MB; output past the cap is drained and discarded, and a truncation notice is appended. |
+| `deny_repeated_reads`     | boolean | Block repeated reads of the same unchanged file section within a session until the file content changes. Default: `false`. Set to `true` to enable.                        |
 | `show_cost_always`        | boolean | Show the session cost in the status bar even when it is `$0.0000` (for example when the model has no per-token pricing configured). Default: `false`, which hides the cost until it is above zero. |
 | `compact_enabled`         | boolean | Master switch for all automatic conversation compaction (both between-turn and mid-turn). Default: `false`. When `false`, nothing is ever compacted automatically.            |
 | `mid_turn_compact_threshold` | number | Opt-in mid-turn compaction. Fraction of the context window (`0.0`–`1.0`) of real provider prompt pressure at which to compact *during* a turn, not just between turns. Unset by default, meaning no mid-turn compaction. Honored only when `compact_enabled` is `true`. Recommended starting value: `0.80`. See Mid-turn compaction below.            |
 | `always_show_welcome`     | boolean | Always show the welcome banner on startup, bypassing the one-shot marker file. Default: `false`.                                                                               |
 | `auto-update-prompts`     | boolean | When `true`, update prompt files that changed in the new version without asking. When `false`, never update. When unset, asks interactively. Nothing happens when the installed prompts already match the embedded defaults. |
 | `auto-update-themes`      | boolean | When `true`, update theme files that changed in the new version without asking. When `false`, never update. When unset, asks interactively. Nothing happens when the installed themes already match the embedded defaults. |
-| `edit_system`             | string  | Edit system mode: `"similarity"` (SEARCH/REPLACE with fuzzy matching, default) or `"hashedit"` (CRC-32 tag-based CAS edits). See Edit System Modes below.                     |
-| `custom_providers`        | object  | Map of provider aliases to `{ "provider_type", "base_url", "api_key_env", "api_style", "headers", "danger_accept_invalid_certs", "timeout_secs" }`. `provider_type` must resolve to a built-in provider type; `api_key_env` is optional. For OpenAI providers, `api_style` selects `"responses"` or `"completions"`, `headers` sets custom HTTP headers (values support `${ENV_VAR}` expansion), and `timeout_secs` sets a whole-request deadline (leave unset to let long streamed replies run). `danger_accept_invalid_certs` disables TLS verification. See the OpenAI API styles section below. |
+| `edit_system`             | string  | Edit system mode: `"similarity"` (SEARCH/REPLACE with fuzzy matching, default), `"hashedit"` (CRC-32 tag-based CAS edits), or `"patch"` (exact context hunks via `edit_patch`). See Edit System Modes below. |
+| `custom_providers`        | object  | Map of provider aliases to `{ "provider_type", "base_url", "api_key_env", "api_style", "headers", "danger_accept_invalid_certs", "timeout_secs" }`. `provider_type` must resolve to a built-in provider type other than `chatgpt`; `api_key_env` is optional (without it, the key comes only from `api_keys["<alias>"]`, never from the built-in provider's env var or `api_keys` entry; with no such entry the provider is keyless and gets an empty key). For OpenAI providers, `api_style` selects `"responses"` or `"completions"`, `headers` sets custom HTTP headers (values support `${ENV_VAR}` expansion), and `timeout_secs` sets a whole-request deadline (leave unset to let long streamed replies run). `danger_accept_invalid_certs` disables TLS verification. See the OpenAI API styles section below. |
 | `permission`              | object  | Permission rules using glob patterns; see the permission config notes below.                                |
 | `permission-regex`        | object  | Same structure as `permission` but patterns are interpreted as regex instead of glob.                       |
 | `permission-allow`        | object  | Map of tool names to lists of glob patterns to allow. Works alongside the `permission` field. See below.    |
@@ -210,23 +216,89 @@ Accepted top-level keys:
 | `default_permission_mode` | string  | Permission mode when no mode boolean/CLI flag is set. Accepts: `standard` (default), `restrictive`, `readonly`, `guarded`, `yolo`.                                          |
 | `show_tool_details`       | boolean or integer | Show tool-result previews in the TUI. `false` hides output, `true` shows all lines, an integer limits to that many lines (e.g. `3`). Default: `3`. |
 | `show_reasoning`          | boolean | Show streamed reasoning text in the TUI. Can still be toggled at runtime with `Ctrl+R` or `/reasoning`. Default: `false`. |
+| `reasoning`               | string  | Startup reasoning level sent to the provider, in the TUI, headless `-p`/`--loop`, and ACP: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. rig maps it per provider (e.g. `reasoning_effort` on OpenAI-compatible Chat Completions, where `off` becomes `"none"`); when rig's model catalog marks the model as non-reasoning, the level is skipped silently instead of failing the request, but a model rig does not know still receives the field, so leave the level unset for a gateway that rejects it. Change it at runtime with `/reasoning <level>`. A `reasoning_effort` key in `extra_body` wins over this setting. Default: unset (nothing sent; the provider default applies). |
 | `statusline`              | table   | Configurable status bar (up to 3 lines of colored segments). When absent, a built-in default layout is used. See Status bar below. |
 | `chat_left_margin`        | integer | Left padding (columns) for the chat area only; input and status rows are unaffected. Default: `0`. |
 | `mouse_capture`           | boolean | When `true` (default), the TUI captures mouse events so zerostack can handle scrolling, click-to-place-cursor, and drag-to-select/copy. When `false`, mouse selection/copy/paste is handled by your terminal emulator instead, but in-app mouse features — including mouse-wheel scrolling — are disabled. Use `PgUp`/`PgDn`, `Ctrl+Up`/`Ctrl+Down`, or `Home`/`End` to scroll when mouse capture is off. |
 | `default_prompt`          | string  | Prompt name to activate on startup. Default: `code`. If the prompt file has a `%%mode=<mode>` first-line directive, the security mode is set automatically (see Prompt directives below). |
 | `editor`                  | string  | Editor command for `Ctrl+G` (default: `$EDITOR` env var, then `editor`, then `nano`).                                                                                        |
-| `api_keys`                | object  | Map of provider names to API keys (e.g. `"openai": "sk-..."`). Used as fallback when the corresponding env var is not set.                                                   |
+| `api_keys`                | object  | Map of provider names to API keys (e.g. `"openai": "sk-..."`). Used as fallback when the corresponding env var is not set. The built-in `chatgpt` provider ignores this map: sign in with `zerostack --login chatgpt`. A custom provider uses only its own entry (keyed by the custom provider name), never the entry of its `provider_type`. Because this map holds secrets, zerostack writes the config file with mode `0600` (owner-only) on Unix, and tightens an existing file to `0600` whenever it saves it. |
 | `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "input_token_cost"?, "output_token_cost"?, "temperature"?, "extra_body"? }`. Can be switched with `/models <name>` or `--quick-model=<name>`. See Provider-specific request body parameters below for `extra_body`. |
 | `prompt_to_model`         | object  | Map of prompt names to quick-model names (e.g. `plan = "glm-52"`). When switching to a prompt, zerostack automatically switches to the corresponding quick model. Empty-string values are treated as "no change". See Prompt-to-model switching below. |
-| `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature. When omitted, recommended MCPs are auto-configured (see below).                                                   |
+| `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature. The recommended MCPs are added to it according to the `enable-*-mcp` keys below, even when this map is set or empty (see Recommended MCP servers). |
 | `enable-exa-mcp`          | boolean | Auto-configure the Exa Web Search MCP server. Default: `true`.                                                                                                         |
 | `enable-context7-mcp`     | boolean | Auto-configure the Context7 MCP server. Default: `false`.                                                                                                              |
 | `enable-grepapp-mcp`      | boolean | Auto-configure the Grep.app MCP server. Default: `false`.                                                                                                              |
 | `allow_all_mcp_calls`     | boolean | When `true`, permission checks are skipped for all MCP tool calls. Default: `false`.                                                                                   |
-| `acp_servers`             | object  | ACP server config map when compiled with the `acp` feature. See the ACP section below.                                                                                       |
-| `acp_host`                | string  | TCP bind host for ACP server mode (equivalent to `--acp-host`).                                                                                                              |
-| `acp_port`                | integer | TCP bind port for ACP server mode (equivalent to `--acp-port`, default: 7243).                                                                                               |
+| `acp_servers`             | object  | Deprecated and ignored (parsed for compatibility only; a warning is logged). See the ACP section below.                                                                      |
+| `acp_host`                | string  | TCP bind host for ACP server mode, used when `--acp-host` is not given. Setting it switches `--acp` to TCP mode.                                                              |
+| `acp_port`                | integer | TCP bind port for ACP server mode, used when `--acp-port` is not given (default: 7243).                                                                                      |
+| `acp_token`               | string  | Token a TCP ACP client must send as its first line. Required for a non-loopback `acp_host`. `ZEROSTACK_ACP_TOKEN` overrides it.                                              |
 | `colors`                  | object  | Background color overrides for the TUI. See the colors section below.                                                                                                       |
+
+## Bash command permission checks
+
+The `bash` tool does not match permission rules against the raw command line.
+It first splits the command into the simple commands it runs, on unquoted `;`,
+newlines, `&&`, `||`, `|`, `|&` and a background `&` (but not on `>&`, `&>`,
+`2>&1` or `>|`, which are redirections), and checks every segment on its own:
+`ls & rm -rf ~` is checked as `ls` and `rm -rf ~`. Quoting follows bash: a `\`
+inside single quotes escapes nothing.
+
+Each segment is normalized before matching: unquoted runs of whitespace are
+collapsed, leading shell keywords and grouping (`then`, `do`, `if`, `!`, `{`,
+`(`) are dropped, quotes and backslashes are removed from the command word, and
+a command word in a system bin directory (`/bin`, `/usr/bin`, `/sbin`,
+`/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`) is reduced to its bare name.
+Leading `VAR=value` assignments and the wrapper commands `command`, `builtin`,
+`exec`, `env`, `nohup`, `nice`, `time`, `timeout`, `stdbuf`, `sudo` and `doas`
+(with their options, `env`'s `VAR=value` arguments, `nice -n N` and
+`timeout`'s duration) are peeled off, so rules match the command actually
+run. So a deny rule such as `rm -rf /**` also catches `/bin/rm -rf /`,
+`\rm -rf /`, `rm  -rf /`, `sudo rm -rf /` and `env FOO=1 nice -n 5 rm -rf /`.
+Other paths (`./rm`, `/tmp/x/ls`) are left alone. `command -v x` is a lookup
+and is not unwrapped.
+
+Unwrapping can itself force a prompt:
+
+- `sudo`/`doas` always prompt, **even in `yolo` mode**, whatever the rules say
+  about the wrapped command (a deny rule still wins). Since the key no longer
+  starts with `sudo`, rules written as `sudo …` no longer match.
+- an assignment to a variable outside a short list of output/logging
+  variables (`RUST_LOG`, `RUST_BACKTRACE`, `NO_COLOR`, `TERM`, `LANG`, `LC_*`,
+  `TZ`, `CI`, …) prompts **only in `guarded` mode**, since `PATH=…`,
+  `LD_PRELOAD=…` or `GIT_SSH_COMMAND=…` change what code runs. In `standard`,
+  `yolo` and the read-only modes assignments are trusted;
+- a wrapper option the parser does not know or that changes its meaning
+  (`sudo -s`, `sudo -i`, `env -S`, an invalid `timeout` duration) forces a
+  prompt and leaves the segment as written.
+
+Because allow rules match by prefix (`echo **`), some constructs are never
+covered by the rule that allowed the command word:
+
+- command substitution (`$(...)`, backticks), also inside double quotes, and
+  process substitution (`<(...)`, `>(...)`) **force a prompt** even when a
+  rule allows the command. In `yolo` mode the prompt is skipped; in
+  `readonly` and `planwrite` modes it becomes a deny;
+- output redirection to a file (`>`, `>>`, `>|`, `&>`, `&>>`, `>&file`, `<>`;
+  `/dev/null`, `/dev/stdout`, `/dev/stderr` and fd duplications such as `2>&1`
+  are ignored) and `uniq IN OUT` write files. How that is handled depends on
+  the mode:
+  - `standard`: each written file is checked like a `write` tool call. Inside
+    the project it is allowed (`echo x > out.txt`, `cargo test >> log.txt`);
+    elsewhere, or when the target contains an expansion (`> "$HOME/f"`), it
+    asks; `write` and `external_directory` deny rules apply;
+  - `guarded`: prompts;
+  - `yolo`: allowed;
+  - `readonly`/`planwrite`: denied.
+
+A deny rule always wins, and `sudo`/`doas` prompt in every mode. Without an
+interactive prompt (headless runs) a forced prompt is a denial, like any other
+`ask`.
+
+The built-in bash rules (used when your config has no `permission.bash`
+section) allow common read-only commands and deny destructive ones; anything
+they do not match follows the mode's default.
 
 ## Sandbox credential masking
 
@@ -242,15 +314,15 @@ masked):
 | `~/.gnupg` | GPG keyrings and the gpg-agent SSH socket |
 | `~/.kube` | Kubernetes cluster credentials |
 | `~/.docker` | Docker registry auth tokens |
-| `~/.config/gh` | GitHub CLI OAuth token |
-| `~/.config/gcloud` | Google Cloud credentials |
-| `~/.config/op` | 1Password CLI session state |
-| `~/.config/sops/age` | sops/age decryption keys |
+| `$XDG_CONFIG_HOME/gh` | GitHub CLI OAuth token |
+| `$XDG_CONFIG_HOME/gcloud` | Google Cloud credentials |
+| `$XDG_CONFIG_HOME/op` | 1Password CLI session state |
+| `$XDG_CONFIG_HOME/sops/age` | sops/age decryption keys |
 
-The last four are relative to the XDG config base: when `$XDG_CONFIG_HOME` is
-set to an absolute path, they are `$XDG_CONFIG_HOME/gh`, `.../gcloud`,
-`.../op` and `.../sops/age` instead, since that is where those tools read
-their credentials.
+The last four are relative to the XDG config base, which defaults to
+`~/.config` when `$XDG_CONFIG_HOME` is unset. A relative `$XDG_CONFIG_HOME`
+is invalid per the XDG spec and is ignored, since that is where those tools
+read their credentials.
 
 The tmpfs is a normal writable filesystem, not a read-only view: a command
 that writes into a masked directory (`ssh-keygen -f ~/.ssh/id_x`,
@@ -350,10 +422,12 @@ this key; see `SECURITY.md`.
 ## System Prompt Suffix (`SUFFIX.md`)
 
 You can append custom text to **every** system prompt by creating a
-`SUFFIX.md` file in the config directory (same location as `config.toml`):
+`SUFFIX.md` file in the data directory (`$XDG_DATA_HOME/zerostack/`, which
+defaults to `~/.local/share/zerostack/`), or in `$ZS_CONFIG_DIR` when that is
+set:
 
-- Linux: `~/.config/zerostack/SUFFIX.md` (or `$ZS_CONFIG_DIR/SUFFIX.md`)
-- macOS: `~/Library/Application Support/zerostack/SUFFIX.md`
+- Linux: `$XDG_DATA_HOME/zerostack/SUFFIX.md` (default `~/.local/share/zerostack/SUFFIX.md`; or `$ZS_CONFIG_DIR/SUFFIX.md`)
+- macOS: `~/Library/Application Support/zerostack/SUFFIX.md` (or `$ZS_CONFIG_DIR/SUFFIX.md`)
 
 If the file exists and contains non-whitespace content, its contents are
 appended at the very end of the system prompt preamble — **after** AGENTS.md,
@@ -396,7 +470,7 @@ to three locations, loaded and merged in this order:
 
 | Location | Trust |
 | -------- | ----- |
-| `~/.config/zerostack/settings.json` (global; on macOS `~/Library/Application Support/zerostack/settings.json`; on Windows `%APPDATA%\zerostack\settings.json`, experimental) | Trusted by default |
+| `$XDG_CONFIG_HOME/zerostack/settings.json` (global; defaults to `~/.config/zerostack/settings.json`; on macOS `~/Library/Application Support/zerostack/settings.json`; on Windows `%APPDATA%\zerostack\settings.json`, experimental) | Trusted by default |
 | `.zerostack/settings.json` (project, relative to CWD) | **Not** trusted by default — see Trust model below |
 | `/etc/zerostack/managed-settings.json` (Linux) / `/Library/Application Support/zerostack/managed-settings.json` (macOS) / `C:\ProgramData\zerostack\managed-settings.json` (Windows, experimental) — admin-controlled | Always trusted; unaffected by `disableAllHooks` |
 
@@ -480,9 +554,15 @@ with stdout JSON is a mixed-channel warning — the JSON is ignored.
 
 Project-level hook handlers (`.zerostack/settings.json` — global and managed
 hooks are trusted automatically) require interactive confirmation the first
-time they'd run, keyed by a hash of the handler's definition (event +
-matcher + command/args/timeout/etc.); changing the definition changes the
-hash and requires re-confirmation. Confirmations persist to
+time they'd run. The prompt shows the event, the matcher and the exact argv
+that will run (`command` plus `args`, or `sh -c '<command>'`). Trust is keyed
+by a SHA-256 hash of the project root, the event, the matcher, every handler
+field (command, args, timeout, async, `if`, once) and the content of every
+file inside the project referenced by the command or its arguments (e.g.
+`./hooks/guard.sh` or `$ZEROSTACK_PROJECT_DIR/hooks/guard.py`). Changing the
+definition or editing a referenced script changes the hash and requires
+re-confirmation. (Trust entries recorded by versions before the switch to
+SHA-256 are no longer recognised; each project hook is confirmed once more.) Confirmations persist to
 `$XDG_DATA_HOME/zerostack/trusted-hooks.json` (a user-level file, so child
 processes/orchestrated subagents sharing it inherit trust automatically). In
 headless contexts (`-p`, `--loop`) an unconfirmed project hook is skipped
@@ -522,6 +602,13 @@ clean boundary, compacts, and resumes the same task on the compacted history.
   reasonable starting value; it leaves headroom below the
   context window while still keeping the live prompt small enough to avoid the
   attention degradation ("context rot") that large, full context windows suffer.
+- **Headless `-p` too.** The interactive TUI and headless `-p` runs both honor
+  the threshold. In `-p` the step that crossed it finishes its tool calls, the
+  history is compacted, and the run resumes the same task. A headless run never
+  stops on context pressure: if a compaction can't bring the prompt under the
+  threshold, it keeps going over the ceiling and retries with a smaller kept
+  tail. Resumes are capped by `--max-agent-turns` (`max_agent_turns`, default 200). `--loop` iterations
+  are not affected.
 
 ```toml
 compact_enabled = true            # master switch (default true)
@@ -636,6 +723,12 @@ global `extra_body` does not follow model switches, so prefer setting it per
 `quick_models` entry — bundled with the matching `provider`/`model` — when the
 parameter is tied to a specific provider.
 
+`extra_body` is merged after the typed request options, so a raw reasoning key
+in it (e.g. `reasoning_effort` on an OpenAI-compatible provider) wins over the
+level set by `reasoning` / `/reasoning`. Drop the key from `extra_body`
+if you want `/reasoning` to control it. The reasoning level applies to the main
+agent only, not to `/btw`.
+
 ## Status bar
 
 The status bar at the bottom is configurable through `[statusline]`: up to 3
@@ -747,7 +840,7 @@ Available items:
 | `chain`               | Chain-of-prompts label. |
 | `compaction`          | Number of compactions (`cmp:<n>`). |
 | `btw`                 | `/btw` side-question token/cost usage. |
-| `reasoning`           | Shows `reasoning` when reasoning is enabled (hidden when off). |
+| `reasoning`           | Shows `reasoning` by default, `reasoning:<level>` once a level is set (e.g. `reasoning:high`), hidden when the level is `off`. |
 | `message_count`       | Number of messages in the session. |
 | `session_age`         | Time since the session was created (e.g. `5m`, `2h10m`). |
 | `session_updated`     | Time since the last message (same format). |
@@ -825,6 +918,19 @@ permission tool keys are `bash`, `read`, `write`, `edit`, `grep`, `find_files`,
 `external_directory` for absolute-path rules outside the working directory, and
 `doom_loop` for repeated identical tool calls (default: `ask`). If `bash` is
 omitted, zerostack installs its built-in safe bash allow/deny rules.
+
+Path rules (`read`, `write`, `edit`, `list_dir`) are matched against the
+path as given (`~` expanded) and against that path joined with the working
+directory. The "outside the working directory" check canonicalizes the path
+when it exists, so a symlink out of the project is treated as external.
+
+`grep` and `find_files` also check their `path` argument (the search root)
+as a `read` of that path: `read` deny rules and the outside-the-project Ask
+apply to it, in addition to the tool's own rules on the search pattern.
+
+When a rule says `ask` but nobody can be asked (headless runs without an
+ask channel, explore subagents), the call is denied with a message saying
+that user approval is needed.
 
 There are two config fields for controlling permissions by pattern:
 
@@ -981,9 +1087,10 @@ no stored token fails to connect until you log in.
 
 ### Recommended MCP servers
 
-When `mcp_servers` is not explicitly set, three recommended MCP servers are
-available. Each can be toggled with a boolean config key (all default to the
-listed API key environment variable when that variable is set):
+Three recommended MCP servers are added on top of whatever `mcp_servers`
+contains (an explicitly set `mcp_servers`, even an empty one, does not turn
+them off). Each is toggled with its own boolean config key, and each sends the
+listed API key environment variable when that variable is set:
 
 | Key                    | Default | Description                                     | Env var              |
 | ---------------------- | ------- | ----------------------------------------------- | -------------------- |
@@ -991,36 +1098,103 @@ listed API key environment variable when that variable is set):
 | `enable-context7-mcp`  | `false` | Context7 documentation lookup (mcp.context7.com) | `CONTEXT7_API_KEY`   |
 | `enable-grepapp-mcp`   | `false` | Grep.app semantic code search (mcp.grep.app)     | `GREP_APP_API_KEY`   |
 
-Set `enable-exa-mcp = false` to disable the Exa default without touching
-`mcp_servers`. Set `"mcp_servers": {}` to disable all MCP auto-configuration.
+Exa is the only one on by default. To turn it off, set `enable-exa-mcp = false`
+(YAML: `enable-exa-mcp: false`). Setting `"mcp_servers": {}` does **not**
+disable it: the recommended servers are controlled only by their
+`enable-*-mcp` keys. With all three keys `false` and no entries in
+`mcp_servers`, no MCP server is configured. These injected servers are never
+written back to the config file.
 
 ## ACP (Agent Communication Protocol) configuration
 
 When compiled with the `acp` feature, zerostack can act as an ACP agent server.
 The following config keys are available:
 
-| Key           | Type    | Description                                            |
-| ------------- | ------- | ------------------------------------------------------ |
-| `acp_servers` | object  | Named ACP server configurations (see below)            |
-| `acp_host`    | string  | TCP bind host for ACP server (default: stdio mode)     |
-| `acp_port`    | integer | TCP bind port for ACP server (default: 7243)           |
+| Key           | Type    | Description                                                              |
+| ------------- | ------- | ------------------------------------------------------------------------ |
+| `acp_host`    | string  | TCP bind host, used when `--acp-host` is not given (default: stdio mode) |
+| `acp_port`    | integer | TCP bind port, used when `--acp-port` is not given (default: 7243)       |
+| `acp_token`   | string  | TCP auth token (see below); `ZEROSTACK_ACP_TOKEN` overrides it           |
+| `acp_servers` | object  | Deprecated, ignored (see below)                                          |
 
-ACP server configs (in `acp_servers`) support two transport types:
+When `--acp` is passed and no host is set (neither `--acp-host` nor
+`acp_host`), zerostack runs in stdio mode (the editor spawns it as a
+subprocess). With a host, it listens on TCP and serves the first client that
+connects (and authenticates, when a token is set). Note that `acp_host` in the
+config file switches every `--acp` launch to TCP, including one spawned by an
+editor that expects stdio, so prefer the CLI flag unless TCP is always wanted.
 
-```json
-{
-  "acp_servers": {
-    "tcp-server": {
-      "host": "127.0.0.1",
-      "port": 7243,
-      "api_key": "optional-key"
-    }
-  }
-}
+#### TCP authentication
+
+The TCP transport runs an agent that can execute shell commands, so:
+
+- **Non-loopback binds need a token.** Binding anything other than
+  `127.0.0.0/8`, `::1` or `localhost` (e.g. `0.0.0.0`) is refused at startup
+  unless a token is configured, via the `ZEROSTACK_ACP_TOKEN` environment
+  variable (preferred, it stays out of files and `ps`) or the `acp_token`
+  config key. Leading and trailing whitespace in the token is ignored; an
+  empty token counts as none.
+- **Handshake.** When a token is configured (on any address, loopback
+  included), the client must send the token followed by `\n` (`\r\n` is also
+  accepted) as the very first line, before any JSON-RPC traffic. No
+  acknowledgement is sent: on success the connection continues as plain
+  newline-delimited JSON-RPC. The comparison is constant-time. A wrong token,
+  a line longer than 4096 bytes, or no complete line within 10 seconds of
+  connecting (a total deadline, so trickling bytes does not extend it) gets
+  `zerostack-acp: authentication failed` and the connection is closed; the
+  server keeps listening for the next client.
+- Without a token, a loopback-only server accepts any local client. Use a
+  token on shared machines.
+
+Example, with a client that does not know the handshake, via `socat`:
+
+```bash
+ZEROSTACK_ACP_TOKEN="$(openssl rand -hex 32)" zerostack --acp --acp-host 0.0.0.0
+# client side:
+(printf '%s\n' "$ZEROSTACK_ACP_TOKEN"; cat) | socat - TCP:server:7243
 ```
 
-When `--acp` is passed without `--acp-host`, zerostack runs in stdio mode
-(the editor spawns it as a subprocess). With `--acp-host`, it listens on TCP.
+TLS is not provided: across untrusted networks, tunnel the port (SSH, WireGuard)
+rather than exposing it.
+
+#### `acp_servers` (deprecated)
+
+`acp_servers` was meant as a map of named transport configs
+(`{"type": "tcp", "host": ..., "port": ..., "api_key": ...}` or
+`{"type": "stdio"}`), but the server never read it, and its `api_key` was never
+checked. It is still parsed so existing config files keep loading, and zerostack
+logs a warning when it is set; use `acp_host`, `acp_port` and `acp_token`
+instead.
+
+### ACP protocol coverage
+
+| Capability              | Behaviour |
+| ----------------------- | --------- |
+| `session/new`           | New in-memory session; MCP servers from the request are connected. |
+| `session/prompt`        | Streams tokens, reasoning, tool calls and results back as `session/update`. One prompt at a time per session: a prompt sent while another is running in the same session is rejected with error `-32600`. A prompt for an unknown or closed session, or one with no text content (only text blocks are read), is rejected with `-32602`. A turn that ends in an error or with an empty answer is rolled back (its prompt is dropped from the history), so the next prompt never follows an unanswered one. |
+| `session/cancel`        | Aborts the run and answers the prompt with the `cancelled` stop reason. A cancelled turn is not recorded in the history: neither the partial answer nor the prompt. |
+| `session/request_permission` | Every `Ask` verdict from the permission checker is forwarded to the client as a permission request (`allow once` / `allow always` / `reject`). A failed or cancelled request denies the tool. The permission checker lives as long as the session, so `allow always` holds for the rest of the session. |
+| `session/load`          | Replays a session's conversation, either one created by this process or one stored in `$XDG_DATA_HOME/zerostack/sessions/`. Loading a session that is already live replays it without replacing it. |
+| `session/list`          | Reports live sessions first, then up to 100 stored sessions (filtered by `cwd` when given; stored sessions saved without a working directory only appear in unfiltered lists). |
+| `session/close`         | Aborts its running turn, if any, and drops the session from memory. |
+| `session/delete`        | Same as close, and removes its stored JSON file. |
+
+Session ids sent by the client to `session/load` and `session/delete` must
+match `[A-Za-z0-9_-]{1,128}` (zerostack's own ids are UUIDs); anything else,
+such as a path, is rejected with an invalid-params error (`-32602`) before it
+reaches the filesystem.
+
+The permission mode follows the same flags and config keys as the TUI
+(`--yolo`, `--accept-all`, `--read-only`, `--guarded`, `--restrictive`,
+`default_permission_mode`), with the same precedence.
+
+The `task` tool (subagents) works in ACP mode: the subagent model is resolved
+from the same config as in the TUI.
+
+ACP-created sessions live in memory only: they are not written to
+`$XDG_DATA_HOME/zerostack/sessions/`, so they disappear when the server exits.
+Sessions started from the TUI (or with `--resume`) do persist, and `session/list`
+and `session/load` see them.
 
 ## TOML configuration
 
@@ -1065,7 +1239,7 @@ contains special characters like `*` or `/`.
 
 ## Edit System Modes
 
-zerostack supports two edit systems, selectable via `edit_system` config key,
+zerostack supports three edit systems, selectable via `edit_system` config key,
 `--edit-system` CLI flag, or `/editsys` slash command:
 
 ### `similarity` (default)
@@ -1073,7 +1247,12 @@ zerostack supports two edit systems, selectable via `edit_system` config key,
 The classic aider-style SEARCH/REPLACE format. The LLM copies exact text from
 read output into `<<<<<<< SEARCH` blocks and provides replacements in
 `>>>>>>> REPLACE` blocks. Falls back to whitespace normalization and fuzzy
-matching when the exact text doesn't match.
+matching when the exact text doesn't match. Each match must be unique: if the
+text (exact, normalised, or a near-identical fuzzy window) occurs more than
+once, the edit fails and asks for more context. Fuzzy matching is skipped for
+very large SEARCH-block/file combinations. Blocks must not overlap, non-UTF-8
+files are refused, and each line keeps its original LF/CRLF ending (see
+[HASHEDIT.md](HASHEDIT.md) §15.5).
 
 ```
 edit_system = "similarity"
@@ -1097,9 +1276,26 @@ Key advantages:
 edit_system = "hashedit"
 ```
 
-Switching between modes is immediate and does not require agent restart.
-The `/editsys` `similarity` and `/editsys` `hashedit` slash commands
-provide the same functionality at runtime.
+### `patch` (opt-in)
+
+Exact context-based editing via the `edit_patch` tool. The agent sends one or
+more `@@` hunks whose lines are prefixed with ` ` (context), `-` (remove) or
+`+` (add). Context and removed lines must match the original file exactly,
+including whitespace and indentation; there is no fuzzy matching. All hunks
+are validated against the original snapshot, must match uniquely without
+overlapping, and are applied atomically. `dry_run: true` validates and returns
+the diff without writing. In this mode `read` prefixes lines with `N: ` for
+reference and the tool descriptions instruct the agent not to copy that
+prefix into patches. See [EDIT_PATCH.md](EDIT_PATCH.md) for the full contract.
+
+```
+edit_system = "patch"
+```
+
+The default remains `similarity`; patch mode must be enabled explicitly by
+config, CLI flag, or `/editsys patch`. Switching modes in a session rebuilds
+the agent immediately; the `/editsys` `similarity`, `/editsys` `hashedit` and
+`/editsys` `patch` commands provide the same functionality at runtime.
 
 ## Prompt directives
 
@@ -1189,8 +1385,8 @@ processes the input as a normal message.
 
 | Transition | Default | Description |
 |-----------|---------|-------------|
-| `brainstorm-to-plan` | `true` | After brainstorming, prompt to move to planning |
-| `plan-to-code` | `true` | After planning, prompt to start coding |
+| `brainstorm-to-plan` | `false` | After brainstorming, prompt to move to planning |
+| `plan-to-code` | `false` | After planning, prompt to start coding |
 | `code-to-review` | `false` | After coding, prompt to run a review |
 
 ### TOML
@@ -1201,6 +1397,8 @@ brainstorm-to-plan = true
 plan-to-code = true
 code-to-review = false
 ```
+
+Every transition is off by default; enable the ones you want.
 
 ### YAML
 
@@ -1387,7 +1585,7 @@ zerostack -v
 ```
 
 Enables full trace-level logging to a timestamped log file under
-`~/.local/share/zerostack/logs/` (or `$ZS_DATA_DIR/logs/`). The log file is
+`$XDG_DATA_HOME/zerostack/logs/` (default `~/.local/share/zerostack/logs/`, or `$ZS_DATA_DIR/logs/`). The log file is
 named `zerostack-YYYY-MM-DD_HH-MM-SS_<pid>.log`. A new file is created per
 instance — previous runs are never overwritten.
 

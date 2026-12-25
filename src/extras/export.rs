@@ -130,7 +130,7 @@ fn session_title(session: &Session) -> String {
     if session.name.is_empty() {
         format!(
             "zerostack session {}",
-            &session.id[..8.min(session.id.len())]
+            crate::session::short_id(&session.id)
         )
     } else {
         session.name.to_string()

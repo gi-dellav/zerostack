@@ -11,7 +11,7 @@ Minimal coding agent written in Rust, inspired by [pi](https://pi.dev/docs/lates
 
 ## Features
 
-- **Multi-provider**: OpenRouter, OpenAI, Anthropic, Gemini, Ollama, plus custom providers
+- **Multi-provider**: OpenRouter, OpenAI (API key or ChatGPT subscription login), Anthropic, Gemini, Ollama, plus custom providers
 - **Standard tools**: all of the standard tools exposed to coding agents, as described by the opencode documentation.
 - **Permission system**: five configurable modes with per-tool patterns, session allowlists, and configurable mode-to-rule application policies
 - **Session management**: save/load/resume sessions, auto-compaction to stay within context windows
@@ -256,10 +256,12 @@ Built-in prompts:
 | **`refactor`**        | Refactoring mode — restructures code for design and maintainability while preserving behavior |
 | **`autoconfig`**      | Configuration mode — reads docs and edits your config/prompts, writes no code |
 | **`orchestrator`**    | Orchestration mode — combines direct tool use with parallel `zerostack` subprocess invocations for heavier work |
-| **`write-text`**      | Technical-writing mode — drafts and reviews unambiguous text in Simplified Technical English |
+| **`write-text`**      | Writing mode — drafts, reviews, and edits clear, readable prose with a human voice (docs, tutorials, READMEs, reports) |
+| **`tutor`**           | Socratic tutoring mode — diagnostic placement, 0-5 skill map, spaced review, mastery assessment |
 
 You can also create custom prompts by placing markdown files in
-`$XDG_CONFIG_HOME/zerostack/prompts/` and referencing them by name.
+`$XDG_DATA_HOME/zerostack/prompts/` (defaults to
+`~/.local/share/zerostack/prompts/`) and referencing them by name.
 
 Additionally, the agent automatically loads `AGENTS.md` or `CLAUDE.md` from the
 project root or any ancestor directory, injecting their contents into the
@@ -545,20 +547,29 @@ default build.
 # Start zerostack in ACP stdio mode (editor spawns this as a subprocess)
 zerostack --acp
 
-# Start zerostack in ACP TCP mode (listen on 0.0.0.0:7243)
-zerostack --acp --acp-host 0.0.0.0 --acp-port 7243
+# Start zerostack in ACP TCP mode, local clients only (127.0.0.1:7243)
+zerostack --acp --acp-host 127.0.0.1 --acp-port 7243
+
+# Listen on all interfaces: refused unless a token is set. The client must send
+# the token as its first line before any JSON-RPC traffic.
+ZEROSTACK_ACP_TOKEN="$(openssl rand -hex 32)" zerostack --acp --acp-host 0.0.0.0
 ```
+
+The TCP transport has no TLS; across untrusted networks, prefer an SSH tunnel
+to a loopback-bound server.
 
 ### ACP config
 
-In `~/.local/share/zerostack/config.yaml`:
+In `$XDG_DATA_HOME/zerostack/config.yaml` (defaults to `~/.local/share/zerostack/config.yaml`):
 
 ```yaml
-acp_servers:
-  my-editor:
-    host: 127.0.0.1
-    port: 7243
+acp_host: 127.0.0.1   # fallback for --acp-host (setting it makes --acp use TCP)
+acp_port: 7243        # fallback for --acp-port
+# acp_token: ...      # required for a non-loopback acp_host; ZEROSTACK_ACP_TOKEN overrides it
 ```
+
+The old `acp_servers` map is ignored. See [docs/CONFIG.md](docs/CONFIG.md#acp-agent-communication-protocol-configuration)
+for the handshake and the protocol coverage.
 
 ACP mode requires setting up an LLM provider (the standard `--provider`, `--model`,
 and API key env vars apply). Without it, zerostack cannot process prompts.
@@ -567,12 +578,13 @@ and API key env vars apply). Without it, zerostack cannot process prompts.
 
 - OpenRouter (default)
 - OpenAI-compatible (vLLM, LiteLLM, etc.)
+- ChatGPT subscription (`zerostack --login chatgpt`, uses your plan's quota)
 - Anthropic
 - Gemini
 - Ollama
 
 Custom providers can be configured with any base URL and API key environment
-variable in `~/.local/share/zerostack/config.yaml`.
+variable in `$XDG_DATA_HOME/zerostack/config.yaml` (defaults to `~/.local/share/zerostack/config.yaml`).
 
 ## License
 

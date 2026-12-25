@@ -61,3 +61,19 @@ fn single_tool_allowlist() {
     let filtered = filter_tools_by_allowlist(tools, &allowlist);
     assert_eq!(tool_names(&filtered), vec!["bash"]);
 }
+
+#[test]
+fn edit_allowlist_accepts_edit_patch_in_patch_mode() {
+    let tools = make_tools(&["read", "edit_patch", "bash"]);
+    let allowlist = vec!["read".to_string(), "edit".to_string()];
+    let filtered = filter_tools_by_allowlist(tools, &allowlist);
+    assert_eq!(tool_names(&filtered), vec!["read", "edit_patch"]);
+}
+
+#[test]
+fn edit_patch_allowlist_selects_patch_tool() {
+    let tools = make_tools(&["read", "edit_patch", "bash"]);
+    let allowlist = vec!["edit_patch".to_string()];
+    let filtered = filter_tools_by_allowlist(tools, &allowlist);
+    assert_eq!(tool_names(&filtered), vec!["edit_patch"]);
+}

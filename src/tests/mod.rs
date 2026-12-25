@@ -1,6 +1,8 @@
 #![allow(unsafe_code)]
 
 #[cfg(all(test, feature = "acp"))]
+mod acp_security_tests;
+#[cfg(all(test, feature = "acp"))]
 mod acp_tests;
 #[cfg(all(test, feature = "advisor"))]
 mod advisor_tests;
@@ -17,6 +19,8 @@ mod btw_tests;
 #[cfg(test)]
 mod chain_tests;
 #[cfg(test)]
+mod chatgpt_tests;
+#[cfg(test)]
 mod checker_tests;
 #[cfg(test)]
 mod cli_custom_flags_tests;
@@ -29,6 +33,8 @@ mod convert_history_tests;
 #[cfg(test)]
 mod crc_tests;
 #[cfg(test)]
+mod edit_patch_tests;
+#[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
 mod engine_tests;
@@ -40,6 +46,8 @@ mod feed_tests;
 mod grep_tests;
 #[cfg(test)]
 mod headless_ask_tests;
+#[cfg(test)]
+mod headless_mid_turn_tests;
 #[cfg(all(test, feature = "subagents"))]
 mod headless_subagent_record_tests;
 #[cfg(test)]
@@ -72,6 +80,8 @@ mod models_catalog_tests;
 #[cfg(all(test, feature = "multimodal"))]
 mod multimodal_tests;
 #[cfg(test)]
+mod no_system_prompt_tests;
+#[cfg(test)]
 mod normalize_tests;
 #[cfg(test)]
 mod parallel_tool_call_tests;
@@ -88,11 +98,15 @@ mod prompt_mode_tests;
 #[cfg(test)]
 mod provider_tests;
 #[cfg(test)]
+mod reasoning_tests;
+#[cfg(test)]
 mod renderer_tests;
 #[cfg(test)]
 mod resumed_history_tests;
 #[cfg(all(test, feature = "rtk"))]
 mod rtk_tests;
+#[cfg(test)]
+mod runner_usage_tests;
 #[cfg(test)]
 mod sandbox_agent_cutoff_tests;
 #[cfg(test)]

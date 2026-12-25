@@ -76,7 +76,11 @@ impl Tool for WriteTool {
         let coaching = check_perm_path(&self.permission, &self.ask_tx, "write", &expanded).await?;
 
         let path = Path::new(&expanded);
-        if path.exists() {
+        // `symlink_metadata`, not `exists()`: a dangling symlink reports
+        // `exists() == false`, and writing would follow it to wherever it
+        // points (possibly outside the project). Any existing directory
+        // entry, including a broken symlink, counts as "already exists".
+        if tokio::fs::symlink_metadata(path).await.is_ok() {
             tracing::warn!("tool write file exists: path={}", expanded);
             return Err(ToolError::Msg(format!(
                 "File '{}' already exists. Use edit for targeted changes, or delete and recreate if a full rewrite is needed.",

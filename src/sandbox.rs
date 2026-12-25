@@ -34,8 +34,22 @@ pub struct Sandbox {
     // "use the real env var", `Some(None)` means "pretend it is unset",
     // `Some(Some(path))` pins the socket path a test masks.
     ssh_auth_sock: Option<Option<std::path::PathBuf>>,
+    // `runtime_dir` replaces the `$XDG_RUNTIME_DIR` (or `/run/user/$UID`)
+    // lookup and `docker_sockets` the built-in docker socket list, with the
+    // same `None` = "use the host" convention as `ssh_auth_sock`.
+    runtime_dir: Option<Option<std::path::PathBuf>>,
+    docker_sockets: Option<Vec<std::path::PathBuf>>,
+    /// Cap on the bytes kept from each of a command's stdout and stderr.
+    max_output_bytes: usize,
     active_groups: Arc<Mutex<HashSet<u32>>>,
 }
+
+/// Default cap on the bytes kept from each output stream of a command.
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Container-engine sockets masked inside the bwrap sandbox: talking to the
+/// Docker daemon is root on the host, whatever the mounts say.
+const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
 
 /// What `sandbox-network` does to the commands a session will actually run
 /// (see `Sandbox::network_effect`). A resolved `false` is a request, not an
@@ -221,6 +235,9 @@ impl Sandbox {
             resolv_conf: None,
             expose: Vec::new(),
             ssh_auth_sock: None,
+            runtime_dir: None,
+            docker_sockets: None,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             active_groups: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -316,6 +333,65 @@ impl Sandbox {
     pub fn with_ssh_auth_sock(mut self, sock: Option<std::path::PathBuf>) -> Self {
         self.ssh_auth_sock = Some(sock);
         self
+    }
+
+    /// Overrides the per-user runtime directory the sandbox hides behind a
+    /// tmpfs; `None` models a host without one.
+    #[cfg(test)]
+    pub fn with_runtime_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.runtime_dir = Some(dir);
+        self
+    }
+
+    /// Overrides the docker socket paths the sandbox masks.
+    #[cfg(test)]
+    pub fn with_docker_sockets(mut self, sockets: Vec<std::path::PathBuf>) -> Self {
+        self.docker_sockets = Some(sockets);
+        self
+    }
+
+    /// Caps the bytes kept from each of a command's output streams. The rest
+    /// is still read (so the command never blocks on a full pipe) but
+    /// discarded, and a truncation notice is appended.
+    #[allow(dead_code)]
+    pub fn with_max_output_bytes(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+
+    /// The per-user runtime directory (`$XDG_RUNTIME_DIR`, else
+    /// `/run/user/$UID`), when it exists. It holds the session bus, the
+    /// keyring, gpg-agent, pulseaudio and podman sockets, so the bwrap sandbox
+    /// covers it with a tmpfs; bwrap creates every `--tmpfs` mountpoint, so a
+    /// missing one must not be emitted.
+    fn runtime_dir(&self) -> Option<std::path::PathBuf> {
+        let dir = match &self.runtime_dir {
+            Some(dir) => dir.clone(),
+            None => std::env::var_os("XDG_RUNTIME_DIR")
+                .map(std::path::PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+                .or_else(|| current_uid().map(|uid| format!("/run/user/{uid}").into())),
+        };
+        dir.filter(|dir| dir.is_dir())
+    }
+
+    /// Docker sockets present on the host, resolved and deduplicated
+    /// (`/var/run` is usually a symlink to `/run`).
+    fn docker_sockets(&self) -> Vec<std::path::PathBuf> {
+        let candidates = self
+            .docker_sockets
+            .clone()
+            .unwrap_or_else(|| DOCKER_SOCKETS.iter().map(Into::into).collect());
+        let mut out: Vec<std::path::PathBuf> = Vec::new();
+        for path in candidates {
+            let Ok(resolved) = path.canonicalize() else {
+                continue;
+            };
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+        out
     }
 
     /// Credential directories this sandbox masks, narrowed to what exists on
@@ -551,6 +627,14 @@ impl Sandbox {
         // cause is undone by the second mask layer further down.
         let masks = self.masked_roots();
         push_mask_layer(&mut cmd, &masks, &self.expose);
+        // The per-user runtime directory holds live IPC endpoints (session
+        // bus, secret service, gpg-agent, podman): hide them all. Emitted
+        // before the cwd bind so a project inside it stays usable.
+        let runtime_dir = self.runtime_dir();
+        if let Some(dir) = &runtime_dir {
+            cmd.arg("--tmpfs");
+            cmd.arg(dir.as_os_str());
+        }
         cmd.arg("--bind");
         cmd.arg(cwd.as_os_str());
         cmd.arg(cwd.as_os_str());
@@ -593,6 +677,14 @@ impl Sandbox {
             .cloned()
             .collect();
         push_mask_layer(&mut cmd, &reopened, &reopened_expose);
+        if let Some(dir) = &runtime_dir
+            && std::iter::once(&cwd)
+                .chain(cache_dir.iter())
+                .any(|bind| contained_in(dir, bind) && !same_dir(dir, bind))
+        {
+            cmd.arg("--tmpfs");
+            cmd.arg(dir.as_os_str());
+        }
         // The advertised ssh-agent socket goes last of all, after every bind
         // that could re-open it: an exposed `~/.gnupg` restores the gpg-agent
         // SSH socket, and a bind whose subtree contains the socket restores it
@@ -600,6 +692,11 @@ impl Sandbox {
         // by hand still cannot reach the agent, with no configuration able to
         // undo it.
         if let Some(sock) = self.ssh_auth_sock() {
+            cmd.arg("--ro-bind-try");
+            cmd.arg("/dev/null");
+            cmd.arg(sock.as_os_str());
+        }
+        for sock in self.docker_sockets() {
             cmd.arg("--ro-bind-try");
             cmd.arg("/dev/null");
             cmd.arg(sock.as_os_str());
@@ -636,17 +733,30 @@ impl Sandbox {
         if !self.network {
             cmd.arg("--unshare-net");
         }
-        cmd.args(["--die-with-parent", &self.shell, "-c", command]);
+        // `--new-session` detaches the command from the controlling terminal,
+        // so it cannot push keystrokes into the user's shell (TIOCSTI).
+        cmd.args([
+            "--new-session",
+            "--die-with-parent",
+            &self.shell,
+            "-c",
+            command,
+        ]);
         configure_child_lifetime(&mut cmd);
         Ok(cmd)
     }
 
     pub async fn output_command(&self, command: &str) -> std::io::Result<Output> {
         let mut cmd = self.wrap_command(command)?;
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Never inherit stdin: in ACP mode it is the JSON-RPC stream, and in
+        // the TUI a read from the terminal stops the job with SIGTTIN.
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
-        let (stdout_handle, stdout) = spawn_pipe_reader(child.stdout.take());
-        let (stderr_handle, stderr) = spawn_pipe_reader(child.stderr.take());
+        let limit = self.max_output_bytes;
+        let (stdout_handle, stdout) = spawn_pipe_reader(child.stdout.take(), limit);
+        let (stderr_handle, stderr) = spawn_pipe_reader(child.stderr.take(), limit);
         let mut guard = ProcessGroupGuard::new(child.id(), self.active_groups.clone());
         let status = child.wait().await?;
 
@@ -660,8 +770,8 @@ impl Sandbox {
         {
             kill_process_group(pid);
         }
-        let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let stderr = stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner()).finish();
+        let stderr = stderr.lock().unwrap_or_else(|e| e.into_inner()).finish();
         guard.disarm();
         Ok(Output {
             status,
@@ -897,18 +1007,101 @@ pub(crate) fn network_hint(stderr: &str) -> Option<String> {
     })
 }
 
+/// Length of the longest prefix of `bytes` that does not end inside a UTF-8
+/// sequence: a cut at that length never splits a character.
+pub(crate) fn utf8_boundary(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    // A sequence is at most 4 bytes, so its lead byte is in the last 4.
+    for back in 1..=len.min(4) {
+        let idx = len - back;
+        let byte = bytes[idx];
+        if byte & 0xC0 == 0x80 {
+            continue; // continuation byte, keep looking for the lead
+        }
+        let needed = match byte {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if back < needed { idx } else { len };
+    }
+    len
+}
+
+/// One output stream of a command, capped at `limit` bytes. Bytes past the
+/// cap are counted, not kept.
+#[derive(Debug, Default)]
+pub(crate) struct CappedOutput {
+    data: Vec<u8>,
+    dropped: u64,
+    limit: usize,
+}
+
+impl CappedOutput {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            dropped: 0,
+            limit,
+        }
+    }
+
+    /// Appends `chunk`, keeping at most `limit` bytes in total. When the cap
+    /// is hit, the kept prefix is cut back to a UTF-8 boundary so the
+    /// truncation never splits a character.
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        if self.dropped > 0 {
+            self.dropped += chunk.len() as u64;
+            return;
+        }
+        let room = self.limit.saturating_sub(self.data.len());
+        if chunk.len() <= room {
+            self.data.extend_from_slice(chunk);
+            return;
+        }
+        self.data.extend_from_slice(&chunk[..room]);
+        let keep = utf8_boundary(&self.data);
+        let trimmed = self.data.len() - keep;
+        self.data.truncate(keep);
+        self.dropped = (chunk.len() - room + trimmed) as u64;
+    }
+
+    /// The kept bytes, followed by a truncation notice when anything was
+    /// dropped.
+    pub(crate) fn finish(&self) -> Vec<u8> {
+        let mut out = self.data.clone();
+        if self.dropped > 0 {
+            out.extend_from_slice(
+                format!(
+                    "\n[output truncated: kept the first {} bytes, discarded {} more; \
+                     redirect to a file or filter with grep/head/tail to see the rest]\n",
+                    self.data.len(),
+                    self.dropped
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    }
+}
+
 fn spawn_pipe_reader(
     pipe: Option<impl tokio::io::AsyncRead + Send + Unpin + 'static>,
+    limit: usize,
 ) -> (
     tokio::task::JoinHandle<std::io::Result<()>>,
-    Arc<Mutex<Vec<u8>>>,
+    Arc<Mutex<CappedOutput>>,
 ) {
-    let output = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::new(Mutex::new(CappedOutput::new(limit)));
     let reader_output = output.clone();
     let handle = tokio::spawn(async move {
         if let Some(mut pipe) = pipe {
             let mut buf = [0; 8192];
             loop {
+                // Reading continues past the cap so the child never blocks on
+                // a full pipe; `push` discards what does not fit.
                 let read = pipe.read(&mut buf).await?;
                 if read == 0 {
                     break;
@@ -916,7 +1109,7 @@ fn spawn_pipe_reader(
                 reader_output
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(&buf[..read]);
+                    .push(&buf[..read]);
             }
         }
         Ok(())
@@ -928,6 +1121,20 @@ async fn join_reader(reader: tokio::task::JoinHandle<std::io::Result<()>>) -> st
     reader
         .await
         .map_err(|e| std::io::Error::other(format!("pipe reader task failed: {e}")))?
+}
+
+/// The real uid of this process, read from `/proc/self` (Linux) so no libc
+/// binding is needed. `None` where `/proc` does not exist.
+fn current_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 pub(crate) fn configure_child_lifetime(cmd: &mut Command) {
@@ -980,7 +1187,6 @@ pub(crate) fn essential_env_from(
         "GIT_ASKPASS",
         "DISPLAY",
         "WAYLAND_DISPLAY",
-        "DBUS_SESSION_BUS_ADDRESS",
         "EDITOR",
         "VISUAL",
         "LD_LIBRARY_PATH",

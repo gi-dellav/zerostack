@@ -2,7 +2,9 @@ use ignore::WalkBuilder;
 use regex::Regex;
 use rig::tool::Tool;
 
-use crate::agent::tools::{AskSender, GrepArgs, PermCheck, ToolError, check_perm, is_skip_dir};
+use crate::agent::tools::{
+    AskSender, GrepArgs, PermCheck, ToolError, check_perm, check_perm_path, is_skip_dir,
+};
 
 pub struct GrepTool {
     pub permission: Option<PermCheck>,
@@ -89,10 +91,15 @@ impl Tool for GrepTool {
         );
         let coaching = check_perm(&self.permission, &self.ask_tx, "grep", &args.pattern).await?;
 
+        let search_path = crate::fs::expand_tilde(args.path.as_deref().unwrap_or("."));
+        // The search root is a read of that directory tree: apply the read
+        // tool's path rules (deny rules, outside-the-project Ask).
+        let path_coaching =
+            check_perm_path(&self.permission, &self.ask_tx, "read", &search_path).await?;
+        let coaching = coaching.or(path_coaching);
+
         let re = Regex::new(&args.pattern)
             .map_err(|e| ToolError::Msg(format!("Invalid regex pattern: {}", e)))?;
-
-        let search_path = crate::fs::expand_tilde(args.path.as_deref().unwrap_or("."));
         let context = args.context_lines.unwrap_or(0);
 
         let include_re = args.include.as_ref().map(|g| {

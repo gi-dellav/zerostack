@@ -72,7 +72,7 @@ pub(crate) fn print_sessions() {
             };
             println!(
                 "  {}  {}  {}msgs  {}  {}{}",
-                &s.id[..8],
+                session::short_id(&s.id),
                 time,
                 s.messages.len(),
                 s.model,
@@ -195,6 +195,10 @@ pub(crate) fn print_config(cli: &cli::Cli, cfg: &config::Config) {
             fmt_opt(cfg.resolve_max_bash_output_lines()),
         ),
         (
+            "bash-timeout-secs",
+            cfg.resolve_bash_timeout_secs().to_string(),
+        ),
+        (
             "max-grep-results",
             cfg.resolve_max_grep_results().to_string(),
         ),
@@ -242,6 +246,7 @@ pub(crate) fn print_config(cli: &cli::Cli, cfg: &config::Config) {
             ("no-tools", no_tools.to_string()),
             ("tools", tools_allowlist),
             ("no-context-files", no_context_files.to_string()),
+            ("no-system-prompt", cli.no_system_prompt.to_string()),
             ("compact", compact.to_string()),
         ],
     );

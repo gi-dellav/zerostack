@@ -11,6 +11,7 @@ use crate::agent::prompt::{SYSTEM_PROMPT, TODO_TOOLS_PROMPT};
 use crate::agent::tools;
 use crate::cli::Cli;
 use crate::config::Config;
+use crate::config::types::{EditSystem, ReasoningLevel};
 use crate::context::ContextFiles;
 #[cfg(feature = "mcp")]
 use crate::extras::mcp::McpClientManager;
@@ -206,7 +207,10 @@ pub(crate) fn filter_tools_by_allowlist(
     let allowed: HashSet<String> = cleaned.iter().cloned().collect();
     let available: Vec<String> = tools.iter().map(|t| t.name().to_string()).collect();
     for name in &allowed {
-        if !available.iter().any(|t| t == name) {
+        let matches_tool = available
+            .iter()
+            .any(|t| t == name || (name == "edit" && t == "edit_patch"));
+        if !matches_tool {
             let suggestion = available
                 .iter()
                 .find(|t| t.eq_ignore_ascii_case(name))
@@ -216,11 +220,13 @@ pub(crate) fn filter_tools_by_allowlist(
             tracing::warn!("--tools: unknown tool '{name}' (ignored)");
         }
     }
+    let is_allowed =
+        |name: &str| allowed.contains(name) || (name == "edit_patch" && allowed.contains("edit"));
     if tracing::enabled!(tracing::Level::WARN) {
         // Also list available tools when filtering leaves empty, to help typo discovery.
         let filtered: Vec<_> = tools
             .iter()
-            .filter(|t| allowed.contains(t.name().as_str()))
+            .filter(|t| is_allowed(t.name().as_str()))
             .collect();
         if filtered.is_empty() {
             tracing::warn!(
@@ -230,18 +236,31 @@ pub(crate) fn filter_tools_by_allowlist(
             );
         }
     }
-    let allowed_ref: HashSet<&str> = allowed.iter().map(|s| s.as_str()).collect();
     let filtered: Vec<DynamicTool> = tools
         .into_iter()
-        .filter(|t| allowed_ref.contains(t.name().as_str()))
+        .filter(|t| is_allowed(t.name().as_str()))
         .collect();
-    if filtered.is_empty() && !allowed_ref.is_empty() {
+    if filtered.is_empty() && !allowed.is_empty() {
         eprintln!(
             "warning: --tools filter left no tools; available: {}",
             available.join(", ")
         );
     }
     filtered
+}
+
+/// Attach the reasoning level as rig's provider-neutral generation option.
+/// `None` leaves the request untouched. A set level always uses
+/// `OnUnsupported::Ignore`, so a model or gateway that cannot take it drops
+/// the field instead of failing the request. A `reasoning_effort` in the
+/// user's `extra_body` (sent as `additional_params`) still wins on the wire.
+pub fn with_reasoning(builder: AgentBuilder, reasoning: Option<ReasoningLevel>) -> AgentBuilder {
+    match reasoning {
+        Some(level) => builder
+            .reasoning(level.to_rig())
+            .on_unsupported(rig::completion::OnUnsupported::Ignore),
+        None => builder,
+    }
 }
 
 /// Bundled arguments for [`build_agent_inner`] and [`build_btw_agent_inner`].
@@ -254,7 +273,11 @@ pub struct AgentBuild<'a> {
     pub permission: Option<PermCheck>,
     pub ask_tx: Option<AskSender>,
     pub sandbox: Sandbox,
+    /// Picks the preamble's reasoning sentence only; nothing on the wire.
     pub reasoning_enabled: bool,
+    /// Reasoning level sent to the provider; `None` sends nothing (provider
+    /// default). See [`with_reasoning`].
+    pub reasoning: Option<ReasoningLevel>,
     pub temperature: Option<f64>,
     /// Provider-specific extra body params (e.g. OpenRouter `provider.order` to
     /// pin Claude to the Anthropic direct route so `cache_control` is honored).
@@ -264,7 +287,11 @@ pub struct AgentBuild<'a> {
     pub mcp_manager: Option<&'a McpClientManager>,
 }
 
-pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_>) -> Agent {
+pub async fn build_agent_inner(
+    model: DynModel<Completion>,
+    build: AgentBuild<'_>,
+    configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
+) -> Agent {
     let AgentBuild {
         cli,
         cfg,
@@ -273,6 +300,7 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
         ask_tx,
         sandbox,
         reasoning_enabled,
+        reasoning,
         temperature,
         extra_body: additional_params,
         #[cfg(feature = "mcp")]
@@ -306,7 +334,7 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
         preamble.push_str(crate::agent::prompt::RTK_PROMPT);
     }
 
-    let mut builder = AgentBuilder::new(model).preamble(&preamble);
+    let mut builder = configure(AgentBuilder::new(model).preamble(&preamble));
 
     if let Some(params) = additional_params {
         builder = builder.additional_params(params);
@@ -322,6 +350,8 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
         builder = builder.temperature(temp);
     }
 
+    builder = with_reasoning(builder, reasoning);
+
     if cli.resolve_no_tools(cfg) {
         return builder.build();
     }
@@ -335,9 +365,17 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
     let write_tool = tools::WriteTool::new(permission.clone(), ask_tx.clone(), max_text_file_size);
     #[cfg(feature = "lsp")]
     let write_tool = write_tool.with_lsp(lsp_manager.clone());
-    let edit_tool = tools::EditTool::new(permission.clone(), ask_tx.clone());
-    #[cfg(feature = "lsp")]
-    let edit_tool = edit_tool.with_lsp(lsp_manager.clone());
+    let edit_tool: DynamicTool = if tools::edit_system() == EditSystem::Patch {
+        let patch_tool = tools::EditPatchTool::new(permission.clone(), ask_tx.clone());
+        #[cfg(feature = "lsp")]
+        let patch_tool = patch_tool.with_lsp(lsp_manager.clone());
+        dynamic_tool(patch_tool)
+    } else {
+        let edit_tool = tools::EditTool::new(permission.clone(), ask_tx.clone());
+        #[cfg(feature = "lsp")]
+        let edit_tool = edit_tool.with_lsp(lsp_manager.clone());
+        dynamic_tool(edit_tool)
+    };
     let base_tools: SmallVec<[DynamicTool; 8]> = SmallVec::from_buf([
         dynamic_tool(tools::ReadTool::new(
             permission.clone(),
@@ -346,15 +384,18 @@ pub async fn build_agent_inner(model: DynModel<Completion>, build: AgentBuild<'_
             max_read_lines,
         )),
         dynamic_tool(write_tool),
-        dynamic_tool(edit_tool),
-        dynamic_tool(tools::BashTool::new(
-            permission.clone(),
-            ask_tx.clone(),
-            sandbox.clone(),
-            max_bash_output_lines,
-            #[cfg(feature = "rtk")]
-            rtk,
-        )),
+        edit_tool,
+        dynamic_tool(
+            tools::BashTool::new(
+                permission.clone(),
+                ask_tx.clone(),
+                sandbox.clone(),
+                max_bash_output_lines,
+                #[cfg(feature = "rtk")]
+                rtk,
+            )
+            .with_default_timeout_secs(cfg.resolve_bash_timeout_secs()),
+        ),
         dynamic_tool(tools::GrepTool::new(
             permission.clone(),
             ask_tx.clone(),

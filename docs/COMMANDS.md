@@ -24,7 +24,7 @@ All slash commands are available from the TUI input prompt.
 | `/rename <name>` | Rename the current session. |
 | `/history` | Show global chat history (last 10 entries across sessions). |
 | `/export [file]` | Export the current session to a standalone HTML page (default `zerostack-session-<id>.html`), or to JSONL when the file ends in `.jsonl`. Requires the `export` feature (enable with `--features export`). |
-| `/import <file>` | Import a session from a JSONL export (or a native session JSON file), save it, and load it. Requires the `export` feature (enable with `--features export`). |
+| `/import <file>` | Import a session from a JSONL export (or a native session JSON file), save it, and load it. The import always gets a fresh session id (it never overwrites an existing session) and starts with an empty permission allowlist, so an imported file cannot pre-approve tools. Requires the `export` feature (enable with `--features export`). |
 | `/share` | Upload the HTML export as a secret GitHub gist and print the URL. Requires `GITHUB_TOKEN` or `GH_TOKEN` and the `export` feature (enable with `--features export`). |
 | `/queue` | List input queued while the agent is busy (same as `/queue ls`). |
 | `/queue clear` | Empty the queue. |
@@ -40,8 +40,9 @@ All slash commands are available from the TUI input prompt.
 | `/provider <name>` | Switch to a different provider. |
 | `/model` | Show the current model. |
 | `/model <name>` | Switch to a different model. |
-| `/models` | List all quick models defined in config. |
-| `/models <name>` | Switch to a named quick model. |
+| `/models` | List the quick models defined in config and the models available from the current provider. |
+| `/models <name>` | Switch to a named quick model, or to a model id of the current provider. |
+| `/models refresh` | Fetch the current provider's model list again (for `chatgpt`, the models the signed-in account can use). |
 | `/models-add <name> <provider> <model>` | Save a new quick model to the config file. |
 
 ## Context Files
@@ -131,12 +132,14 @@ You are in read-only mode. Only read files and explore.
 | ------- | ----------- |
 | `/compress [instructions]` | Compress conversation history to free context window space. |
 | `/compact` | Alias for `/compress`. |
-| `/editsys` | Show the current edit system mode (similarity or hashedit). |
+| `/editsys` | Show the current edit system mode (similarity, hashedit, or patch). |
 | `/editsys similarity` | Use SEARCH/REPLACE with fuzzy matching for edits (default). |
 | `/editsys hashedit` | Use CRC-32 tag-based edits (token-efficient, CAS-guarded). |
+| `/editsys patch` | Use exact `@@` hunks via `edit_patch` (no fuzzy matching, atomic). |
 | `/btw <message>` | Ask a quick side question in parallel, without touching the main conversation. It forks the current context (including the main agent's in-flight turn, if any), answers using read-only tools (read/grep/find_files/list_dir, no writes or bash), and prints the answer inline. Works even while the main agent is running. Nothing is written to history; its token cost is shown separately as `btw:$…`. Ctrl-C cancels an in-flight `/btw` without disturbing the main agent. |
-| `/reasoning` | Toggle LLM reasoning on/off (requires model support). |
-| `/thinking` | Alias for `/reasoning`. |
+| `/reasoning <level>` | Set the reasoning level sent to the provider: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. rig maps it per provider (e.g. `reasoning_effort` on OpenAI-compatible Chat Completions, `off` becomes `"none"`); when rig's model catalog marks the model as non-reasoning, the level is skipped silently instead of failing the request, but a model rig does not know still receives the field, so leave the level unset for a gateway that rejects it. A `reasoning_effort` set in `extra_body` wins over this level on the wire. Startup default: the `reasoning` config key; when neither is set, nothing is sent and the provider default applies. Like the bare toggle, it also shows streamed reasoning text for any level other than `off` and hides it for `off`, overriding `show_reasoning`. |
+| `/reasoning` | Toggle: from unset or `off` to `medium`, from any other level to `off`. Also shows/hides streamed reasoning text like `Ctrl+R`. |
+| `/thinking` | Alias for `/reasoning` (same arguments). |
 | `/review [msg]` | Run a one-shot code review. Activates the `review` prompt in readonly mode, submits a review message, and restores the previous prompt afterward. Without a message, auto-generates one based on session and worktree context. |
 | `/toggle` | Show available toggleable features. |
 | `/toggle todo [on\|off]` | Enable or disable todo-list tools. |
@@ -260,7 +263,8 @@ message, and after the response restores the previous prompt and
 | -------- | ------ |
 | `Enter` | Send message. |
 | `Alt+Enter` / `Shift+Enter` | Insert newline. |
-| `Ctrl+C` / `Ctrl+D` | Cancel current agent response or quit. |
+| `Ctrl+C` | Cancel the running agent (or an in-flight `/btw`). When idle, clears the input if it holds text; quits only when the input is empty. |
+| `Ctrl+D` | Delete the character under the cursor when the input holds text. On an empty input: cancel the running agent, or quit when idle. |
 | `Ctrl+W` | Delete word backwards. |
 | `Ctrl+U` / `Ctrl+K` | Delete to start / end of line. |
 | `Ctrl+Y` | Yank (paste) the most recently deleted text. |
@@ -276,6 +280,8 @@ message, and after the response restores the previous prompt and
 | `Alt+P` | Open the prompt switcher (fuzzy filter, `Enter` applies immediately via `/prompt <name>`, including `%%mode=` and `[prompt_to_model]`). |
 | `Tab` | Insert two spaces. |
 | `@` at word start | Open the file picker. |
+| `@..` | Open the file picker in the parent directory (files and directories). |
+| `@~` | Open the file picker in the home directory. |
 | `Up / Down` | Navigate command history. |
 | `PageUp / PageDown` | Scroll viewport. |
 | `Home / End` | Scroll to top / bottom. |

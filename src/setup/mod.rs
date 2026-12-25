@@ -159,6 +159,7 @@ fn builtin_provider_names() -> &'static [&'static str] {
     &[
         "openrouter",
         "openai",
+        "chatgpt",
         "anthropic",
         "gemini",
         "ollama",
@@ -736,6 +737,7 @@ fn make_provider_detail_state(
     // without editing would copy the env secret into config.toml.
     let env_key_value = api_key_value.clone();
 
+    let has_base_url = !base_url.is_empty();
     let mut fields: Vec<FieldDef> = Vec::new();
 
     if !is_builtin {
@@ -776,6 +778,17 @@ fn make_provider_detail_state(
         editable: true,
         masked: true,
     });
+
+    // The ChatGPT sign-in lives outside the wizard and takes no key. A custom
+    // provider of the same name (it has a base URL) still does.
+    if name == crate::chatgpt::PROVIDER_NAME && !has_base_url {
+        fields = vec![FieldDef {
+            label: "Sign in",
+            value: "run: zerostack --login chatgpt".to_string(),
+            editable: false,
+            masked: false,
+        }];
+    }
 
     Screen::ProviderDetail {
         is_new,
@@ -837,14 +850,17 @@ fn run_inner(cfg: &mut Config) -> anyhow::Result<SetupOutcome> {
                         // Persist immediately: previously this only updated
                         // in-memory state, so edits were lost on crash,
                         // kill, or terminal close before Quit/Launch.
-                        crate::config::save_config(&new_cfg)?;
+                        // Only this edit is written: `ctx.cfg` also carries
+                        // project-local and CLI values that must stay out
+                        // of the global config file.
+                        crate::config::save_config_changes(&ctx.cfg, &new_cfg)?;
                         ctx.screen = new_screen;
                         ctx.cfg = new_cfg;
                         ctx.message = Some("Saved".to_string());
                     }
                     KeyResult::Outcome(outcome, new_cfg) => {
+                        crate::config::save_config_changes(&ctx.cfg, &new_cfg)?;
                         *cfg = new_cfg;
-                        crate::config::save_config(cfg)?;
                         return Ok(outcome);
                     }
                 }
@@ -1247,13 +1263,13 @@ fn handle_provider_detail_key(ctx: &Ctx, key: KeyEvent) -> anyhow::Result<KeyRes
                         Some("Provider Type is required".to_string()),
                     )));
                 }
-                if crate::auth::ProviderKind::from_name(&new_provider_type).is_none() {
+                if crate::auth::ProviderKind::custom_type(&new_provider_type).is_none() {
                     return Ok(KeyResult::Screen(make_screen(
                         fields,
                         selected_field,
                         None,
                         Some(format!(
-                            "Unknown provider type '{new_provider_type}' (valid: openrouter, openai, anthropic, gemini, ollama, opencode-zen, opencode-go, custom)"
+                            "Unknown or unsupported provider type '{new_provider_type}' (valid: openrouter, openai, anthropic, gemini, ollama, opencode-zen, opencode-go, custom)"
                         )),
                     )));
                 }
@@ -1826,7 +1842,35 @@ fn apply_autoconfigure(cfg: &mut Config) {
 
 #[cfg(test)]
 mod tests {
-    use super::masked_key;
+    use super::*;
+
+    #[test]
+    fn setup_rejects_chatgpt_as_a_custom_provider_type() {
+        let mut screen = make_provider_detail_state(true, false, "gw".into(), &Config::default());
+        let Screen::ProviderDetail { fields, .. } = &mut screen else {
+            unreachable!()
+        };
+        for field in fields.iter_mut() {
+            match field.label {
+                "Provider Type" => field.value = "chatgpt".into(),
+                "Base URL" => field.value = "https://example.test".into(),
+                _ => {}
+            }
+        }
+        let ctx = Ctx {
+            cfg: Config::default(),
+            screen,
+            cols: 80,
+            rows: 24,
+            message: None,
+        };
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        let Ok(KeyResult::Screen(Screen::ProviderDetail { error, .. })) = handle_key(&ctx, save)
+        else {
+            panic!("chatgpt must not be saved as a custom provider type")
+        };
+        assert!(error.unwrap().contains("'chatgpt'"));
+    }
 
     #[test]
     fn masked_key_is_char_boundary_safe() {

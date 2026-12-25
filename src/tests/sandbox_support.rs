@@ -50,12 +50,16 @@ pub(super) fn triple_at(args: &[String], flag: &str, src: &str, dst: &str) -> Op
 /// cache bind is pointed at a scratch path because assembling the arguments
 /// creates that directory, which must never be the developer's real
 /// `~/.cache`, and the mask list is given explicitly so assertions do not
-/// depend on which credential directories the host happens to have.
+/// depend on which credential directories the host happens to have. For the
+/// same reason the runtime-directory tmpfs and the docker socket masks are
+/// pinned off; the tests for those set them explicitly.
 pub(super) fn backend_sandbox(backend: &str, masks: Vec<PathBuf>, cache_dir: PathBuf) -> Sandbox {
     Sandbox::new(true, backend)
         .with_backend_available(true)
         .with_cache_dir(cache_dir)
         .with_mask_roots(masks)
+        .with_runtime_dir(None)
+        .with_docker_sockets(Vec::new())
 }
 
 /// `backend_sandbox` on the default backend, which is what almost every

@@ -14,6 +14,7 @@ use crate::event::{AgentEvent, BtwEvent};
 use crate::extras::hooks::LoopInfo;
 use crate::retry::{self, RetryConfig};
 use crate::session::{MessageRole, Session};
+use crate::ui::state::TurnUsage;
 
 pub struct AgentRunner {
     pub event_rx: mpsc::Receiver<AgentEvent>,
@@ -268,9 +269,12 @@ pub fn spawn_agent(
 ) -> AgentRunner {
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(32);
 
+    // The global subagent sink holds only a weak handle (see
+    // `set_subagent_event_tx`), so it never keeps this channel open on its own.
     #[cfg(feature = "subagents")]
-    crate::extras::subagents::set_subagent_event_tx(event_tx.clone());
+    crate::extras::subagents::set_subagent_event_tx(&event_tx);
 
+    let watcher_tx = event_tx.clone();
     let join = tokio::spawn(async move {
         tracing::debug!(
             "spawn_agent: prompt_len={}, media={}, history_len={}, max_attempts={}",
@@ -292,6 +296,10 @@ pub fn spawn_agent(
         let mut consecutive_stop_blocks: u32 = 0;
         #[cfg(feature = "hooks")]
         const MAX_STOP_BLOCKS: u32 = 8;
+        // Usage of the most recent provider call, across Stop-hook
+        // continuations: its prompt size is the real context size, which is
+        // what `Done` carries for calibration.
+        let mut last_call = TurnUsage::default();
 
         loop {
             let mut stream = match start_stream(
@@ -388,14 +396,20 @@ pub fn spawn_agent(
                             usage.input_tokens,
                             usage.output_tokens,
                         );
+                        last_call = TurnUsage {
+                            input_tokens: usage.input_tokens.unwrap_or(0),
+                            output_tokens: usage.output_tokens.unwrap_or(0),
+                            cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
+                            cache_creation_input_tokens: usage
+                                .cache_creation_input_tokens
+                                .unwrap_or(0),
+                        };
                         let _ = event_tx
                             .send(AgentEvent::CompletionCall {
-                                input_tokens: usage.input_tokens.unwrap_or(0),
-                                output_tokens: usage.output_tokens.unwrap_or(0),
-                                cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
-                                cache_creation_input_tokens: usage
-                                    .cache_creation_input_tokens
-                                    .unwrap_or(0),
+                                input_tokens: last_call.input_tokens,
+                                output_tokens: last_call.output_tokens,
+                                cached_input_tokens: last_call.cached_input_tokens,
+                                cache_creation_input_tokens: last_call.cache_creation_input_tokens,
                             })
                             .await;
                     }
@@ -425,7 +439,6 @@ pub fn spawn_agent(
             if !res.messages.is_empty() {
                 conversation.extend(res.messages.iter().cloned());
             }
-            let usage = res.usage();
 
             if !res.output().is_empty() {
                 #[cfg(feature = "hooks")]
@@ -456,10 +469,7 @@ pub fn spawn_agent(
                 let _ = event_tx
                     .send(AgentEvent::Done {
                         response: CompactString::from(res.output()),
-                        input_tokens: usage.input_tokens.unwrap_or(0),
-                        output_tokens: usage.output_tokens.unwrap_or(0),
-                        cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
-                        cache_creation_input_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+                        last_call,
                     })
                     .await;
                 return;
@@ -481,15 +491,50 @@ pub fn spawn_agent(
         }
     });
 
+    let abort_handle = join.abort_handle();
+    tokio::spawn(watch_agent_task(join, watcher_tx));
+
     AgentRunner {
         event_rx,
-        abort_handle: join.abort_handle(),
+        abort_handle,
+    }
+}
+
+/// Message delivered when the agent task dies without sending `Done`/`Error`.
+pub(crate) const AGENT_TASK_PANICKED: &str = "agent task panicked; the turn was aborted";
+pub(crate) const AGENT_TASK_CANCELLED: &str = "agent task was cancelled";
+
+/// Waits for the agent task and turns an abnormal end (panic or abort) into an
+/// [`AgentEvent::Error`], so the consumer never waits forever for a terminal
+/// event. A normal return has already sent `Done`/`Error` itself. Once the
+/// task is gone the global subagent sink is cleared too, so nothing can keep
+/// the finished run's channel alive.
+pub(crate) async fn watch_agent_task(
+    join: tokio::task::JoinHandle<()>,
+    event_tx: mpsc::Sender<AgentEvent>,
+) {
+    let result = join.await;
+    #[cfg(feature = "subagents")]
+    crate::extras::subagents::clear_subagent_event_tx(&event_tx);
+    if let Err(e) = result {
+        let msg = if e.is_panic() {
+            tracing::error!("agent task panicked: {e}");
+            AGENT_TASK_PANICKED
+        } else {
+            AGENT_TASK_CANCELLED
+        };
+        // An aborted run's receiver is usually gone already; that's fine.
+        let _ = event_tx
+            .send(AgentEvent::Error(CompactString::from(msg)))
+            .await;
     }
 }
 
 /// Headless (`-p`, `--loop`) counterpart to [`spawn_agent`]. Drives rig's own
 /// multi-turn loop and prints tokens as they stream. A `Stop` hook forces one
 /// more turn by starting a fresh run over the committed transcript.
+// The binary goes through `run_print_with_ceiling`; tests drive this wrapper.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run_print(
     agent: &Agent,
     prompt: &str,
@@ -500,6 +545,68 @@ pub async fn run_print(
     history: Vec<Message>,
     #[cfg(feature = "hooks")] loop_info: Option<LoopInfo>,
 ) -> anyhow::Result<PrintOutcome> {
+    run_print_with_ceiling(
+        agent,
+        prompt,
+        pure_stdout,
+        retry_config,
+        history,
+        #[cfg(feature = "hooks")]
+        loop_info,
+        None,
+    )
+    .await
+}
+
+/// Mid-turn compaction settings for a headless run: the `-p` counterpart of
+/// the TUI's `CompletionCall` pressure check (`App`, `mid_turn_compact_threshold`).
+#[derive(Clone, Copy, Debug)]
+pub struct MidTurnCeiling {
+    pub context_window: u64,
+    pub threshold: f64,
+    pub anthropic_native: bool,
+    /// Set right after a compaction. If the next provider call is still over
+    /// the threshold, compacting again cannot help (mirrors the TUI's
+    /// `awaiting_compaction_relief`); any call under it clears the flag.
+    pub awaiting_relief: bool,
+    /// Calls allowed over the threshold before the run stops again. Set to 1
+    /// when compaction cannot help, so the respawned run always makes progress.
+    pub grace_calls: u32,
+}
+
+/// Why a headless run stopped early: the completion that crossed the ceiling
+/// returned tool calls, they all ran, and the run stopped before the next
+/// request, so no finished work is thrown away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidTurnStop {
+    /// Prompt pressure crossed the threshold: compact and resume.
+    Compact { prompt_tokens: u64 },
+    /// Still over the threshold right after a compaction: compacting again
+    /// now would not help, so the caller lets a call through instead.
+    Exhausted { prompt_tokens: u64 },
+}
+
+/// [`run_print`] with an optional mid-turn ceiling. When the real
+/// provider-reported prompt of a call crosses `ceiling.threshold *
+/// ceiling.context_window` and that completion asked for tools, the run stops
+/// once those tools have returned and [`PrintOutcome::mid_turn_stop`] says
+/// why; the caller compacts and resumes.
+pub async fn run_print_with_ceiling(
+    agent: &Agent,
+    prompt: &str,
+    pure_stdout: bool,
+    retry_config: &RetryConfig,
+    history: Vec<Message>,
+    #[cfg(feature = "hooks")] loop_info: Option<LoopInfo>,
+    mut ceiling: Option<MidTurnCeiling>,
+) -> anyhow::Result<PrintOutcome> {
+    let mut mid_turn_stop: Option<MidTurnStop> = None;
+    // Set at an over-threshold completion; becomes `mid_turn_stop` once that
+    // completion's tool calls have all returned.
+    let mut stop_after_tools: Option<MidTurnStop> = None;
+    // Per-call usage, summed: the run's usage when it stops before rig's
+    // `FinalResponse` (which is what normally carries the totals).
+    let mut calls_usage = Usage::default();
     let mut conversation = history;
     #[cfg_attr(not(feature = "hooks"), allow(unused_mut))]
     let mut current_prompt = prompt.to_string();
@@ -511,7 +618,7 @@ pub async fn run_print(
     #[cfg(feature = "subagents")]
     let (subagent_tx, mut subagent_rx) = mpsc::channel::<AgentEvent>(32);
     #[cfg(feature = "subagents")]
-    crate::extras::subagents::set_subagent_event_tx(subagent_tx.clone());
+    crate::extras::subagents::set_subagent_event_tx(&subagent_tx);
     #[cfg(feature = "subagents")]
     let _subagent_tx = subagent_tx;
     #[cfg(feature = "subagents")]
@@ -624,6 +731,12 @@ pub async fn run_print(
                         #[cfg(feature = "subagents")]
                         subagent_calls: std::mem::take(&mut pending_subagent_calls),
                     });
+                    if stop_after_tools.is_some() && pending_calls.is_empty() {
+                        // Every call of the over-threshold completion has its
+                        // result: stop before rig sends the next request.
+                        mid_turn_stop = stop_after_tools.take();
+                        break;
+                    }
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(res)) => {
                     usage = res.usage();
@@ -655,11 +768,48 @@ pub async fn run_print(
                     }
                     break;
                 }
+                Ok(MultiTurnStreamItem::CompletionCall(call)) => {
+                    calls_usage += call.usage;
+                    if let Some(c) = ceiling.as_mut()
+                        && c.context_window > 0
+                    {
+                        let prompt_tokens = Session::real_input_tokens(
+                            c.anthropic_native,
+                            call.usage.input_tokens.unwrap_or(0),
+                            call.usage.cached_input_tokens.unwrap_or(0),
+                            call.usage.cache_creation_input_tokens.unwrap_or(0),
+                        );
+                        let over = prompt_tokens as f64 / c.context_window as f64 > c.threshold;
+                        if over && c.grace_calls > 0 {
+                            // Let this call through (compaction could not help
+                            // yet); the next crossing compacts again.
+                            c.grace_calls -= 1;
+                        } else if over {
+                            // rig reports a completion's usage when its reply
+                            // ends, before that turn's tool calls surface. Keep
+                            // the work: let those tools run, then stop after the
+                            // last result, before the next request goes out. If
+                            // the reply had no tool calls it was the final
+                            // answer and the run simply finishes.
+                            stop_after_tools = Some(if c.awaiting_relief {
+                                MidTurnStop::Exhausted { prompt_tokens }
+                            } else {
+                                MidTurnStop::Compact { prompt_tokens }
+                            });
+                        }
+                        c.awaiting_relief = false;
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => {
                     return Err(anyhow::anyhow!("{e}"));
                 }
             }
+        }
+
+        if mid_turn_stop.is_some() {
+            usage = calls_usage;
+            break;
         }
 
         #[cfg(feature = "hooks")]
@@ -675,6 +825,7 @@ pub async fn run_print(
         response: full_response,
         usage,
         tool_interactions: recorded_interactions,
+        mid_turn_stop,
     })
 }
 
@@ -721,6 +872,8 @@ pub struct PrintOutcome {
     pub response: String,
     pub usage: Usage,
     pub tool_interactions: Vec<ToolInteraction>,
+    /// `Some` when the run stopped early at the mid-turn ceiling.
+    pub mid_turn_stop: Option<MidTurnStop>,
 }
 
 fn format_tool_args_summary(args_json: &serde_json::Value) -> String {

@@ -318,12 +318,23 @@ async fn run_string_reasoning_toggles() {
     let _guard = crate::tests::fake_model::run_print_guard::acquire();
     let (mut engine, _model) = engine_with_turns(vec![]);
 
+    // Unset toggles to medium, any level toggles to off.
     let out = engine.run_string("/reasoning").await.expect("toggle");
     assert_eq!(out.kind, RunKind::Command);
-    assert!(out.text.contains("off"), "got: {}", out.text);
+    assert!(out.text.contains("reasoning: medium"), "got: {}", out.text);
 
     let out = engine.run_string("/reasoning").await.expect("toggle");
-    assert!(out.text.contains("on"), "got: {}", out.text);
+    assert!(out.text.contains("reasoning: off"), "got: {}", out.text);
+
+    let out = engine.run_string("/reasoning xhigh").await.expect("set");
+    assert!(out.text.contains("reasoning: xhigh"), "got: {}", out.text);
+
+    let out = engine.run_string("/thinking bogus").await.expect("reject");
+    assert!(
+        out.text.contains("unknown reasoning level"),
+        "got: {}",
+        out.text
+    );
 }
 
 #[tokio::test]

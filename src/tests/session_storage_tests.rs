@@ -580,3 +580,231 @@ fn saved_session_keeps_media_references() {
     assert_eq!(found[0].messages[0].media[0].mime, "image/png");
     drop(env);
 }
+
+// --- session ids are file names: validate them (S6) ---
+
+#[test]
+fn is_valid_session_id_accepts_uuids_and_rejects_paths() {
+    use crate::session::storage::is_valid_session_id;
+    let s = Session::new("openai", "gpt-4", 128000, "");
+    assert!(is_valid_session_id(&s.id));
+    assert!(is_valid_session_id("abc_DEF-123"));
+    assert!(is_valid_session_id(&"a".repeat(128)));
+    assert!(!is_valid_session_id(""));
+    assert!(!is_valid_session_id(&"a".repeat(129)));
+    assert!(!is_valid_session_id("../evil"));
+    assert!(!is_valid_session_id("a/b"));
+    assert!(!is_valid_session_id("a\\b"));
+    assert!(!is_valid_session_id("a.json"));
+    assert!(!is_valid_session_id("é"));
+    assert!(!is_valid_session_id("a b"));
+}
+
+#[test]
+fn save_session_refuses_invalid_id() {
+    let env = setup_test_env();
+    let mut s = Session::new("openai", "gpt-4", 128000, "");
+    s.id = "../escaped".into();
+    assert!(save_session(&s).is_err());
+    let escaped = std::path::PathBuf::from(&env.data_dir).join("escaped.json");
+    assert!(!escaped.exists(), "nothing written outside sessions/");
+    drop(env);
+}
+
+#[test]
+fn delete_session_refuses_invalid_id() {
+    let env = setup_test_env();
+    let victim = std::path::PathBuf::from(&env.data_dir).join("victim.json");
+    std::fs::write(&victim, "{}").unwrap();
+    assert!(delete_session("../victim").is_err());
+    assert!(victim.exists(), "delete must not escape sessions/");
+    drop(env);
+}
+
+#[test]
+fn finders_skip_session_files_with_invalid_ids() {
+    let env = setup_test_env();
+    let mut s = Session::new("openai", "gpt-4", 128000, "evilname");
+    s.id = "../../x".into();
+    let json = serde_json::to_string(&s).unwrap();
+    let dir = std::path::PathBuf::from(&env.data_dir).join("sessions");
+    std::fs::write(dir.join("planted.json"), json).unwrap();
+    assert!(find_sessions_by_prefix("").unwrap().is_empty());
+    assert!(
+        crate::session::storage::find_session_by_name("evilname")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::session::storage::find_recent_sessions(5)
+            .unwrap()
+            .is_empty()
+    );
+    drop(env);
+}
+
+#[test]
+fn find_recent_sessions_skips_corrupt_files_until_limit() {
+    let env = setup_test_env();
+    let dir = std::path::PathBuf::from(&env.data_dir).join("sessions");
+    let mut valid = Session::new("openai", "gpt-4", 128000, "");
+    valid.add_message(MessageRole::User, "hello");
+    save_session(&valid).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join(format!("{}.json", valid.id)))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    // Newer, unparsable files used to fill the take(limit) window.
+    for i in 0..3 {
+        std::fs::write(dir.join(format!("corrupt-{i}.json")), "{not json").unwrap();
+    }
+    let found = crate::session::storage::find_recent_sessions(1).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, valid.id);
+    drop(env);
+}
+
+#[test]
+fn session_atomic_write_leaves_no_temp_files_under_concurrency() {
+    let env = setup_test_env();
+    let path = std::path::PathBuf::from(&env.data_dir).join("shared.json");
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for j in 0..20 {
+                    crate::session::storage::atomic_write(&path, &format!("[{i},{j}]")).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        serde_json::from_str::<Vec<u32>>(&content).is_ok(),
+        "{content}"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&env.data_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+    drop(env);
+}
+
+// --- global chat history: locked read-modify-write ---
+
+fn history_entry(n: usize) -> crate::session::chat_history::ChatHistoryEntry {
+    crate::session::chat_history::ChatHistoryEntry {
+        content: format!("entry {n}"),
+        timestamp: "2026-01-01T00:00:00Z".into(),
+    }
+}
+
+#[test]
+fn chat_history_concurrent_appends_lose_nothing() {
+    let dir = std::env::temp_dir().join(format!(
+        "zs_hist_conc_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chat_history.json");
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for j in 0..10 {
+                    crate::session::chat_history::append_entry_at(
+                        &path,
+                        &history_entry(t * 100 + j),
+                    )
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let entries: Vec<crate::session::chat_history::ChatHistoryEntry> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(entries.len(), 80);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_history_keeps_corrupt_file_when_backup_fails() {
+    let dir = std::env::temp_dir().join(format!(
+        "zs_hist_bak_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chat_history.json");
+    std::fs::write(&path, "{corrupt").unwrap();
+    // A non-empty directory at the backup path makes the rename fail.
+    let bak = dir.join("chat_history.json.bak");
+    std::fs::create_dir_all(bak.join("blocker")).unwrap();
+    let res = crate::session::chat_history::append_entry_at(&path, &history_entry(1));
+    assert!(res.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{corrupt");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_history_backs_up_corrupt_file_and_starts_fresh() {
+    let dir = std::env::temp_dir().join(format!(
+        "zs_hist_ok_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chat_history.json");
+    std::fs::write(&path, "{corrupt").unwrap();
+    crate::session::chat_history::append_entry_at(&path, &history_entry(1)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("chat_history.json.bak")).unwrap(),
+        "{corrupt"
+    );
+    let entries: Vec<crate::session::chat_history::ChatHistoryEntry> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(entries.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- crate::fs::atomic_write_sync ---
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_sync_applies_mode_and_tightens_existing_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "zs_aws_mode_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("secret.toml");
+    std::fs::write(&path, "old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    crate::fs::atomic_write_sync(&path, "new", Some(0o600)).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+
+    // Without a mode, existing permissions are preserved.
+    let other = dir.join("script.sh");
+    std::fs::write(&other, "old").unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o750)).unwrap();
+    crate::fs::atomic_write_sync(&other, "new", None).unwrap();
+    let mode = std::fs::metadata(&other).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -523,9 +523,12 @@ fn abort_merge_best_effort() {
 /// Phase 2: After a successful merge (or after conflicts are resolved),
 /// delete the worktree and delete the branch. Leaves CWD in the main repo
 /// (the worktree directory no longer exists, so restoring to it is wrong).
-/// The `force` flag only affects `worktree remove` (dirty worktree);
-/// branch deletion always uses `-D` because squash merges never advance the
-/// branch ref, so `-d` ("fully merged") does not apply to them.
+/// The `force` flag only affects `worktree remove`: without it, git refuses
+/// to remove a worktree with modified or untracked files. Branch deletion
+/// always uses `-D` because squash merges never advance the branch ref, so
+/// `-d` ("fully merged") does not apply to them. Changes stashed by
+/// `try_merge` are popped even when cleanup fails; if both fail, the error
+/// reports both.
 pub fn complete_merge(state: &MergeState) -> Result<(), String> {
     complete_merge_with_force(state, false)
 }
@@ -534,56 +537,70 @@ pub fn complete_merge_force(state: &MergeState) -> Result<(), String> {
     complete_merge_with_force(state, true)
 }
 
-fn complete_merge_with_force(state: &MergeState, _force: bool) -> Result<(), String> {
+fn complete_merge_with_force(state: &MergeState, force: bool) -> Result<(), String> {
     let mut guard = ChdirGuard::new(&state.info.main_repo_path)?;
 
-    let result = (|| {
-        run_git([
-            "worktree",
-            "remove",
-            "--force",
-            &state.info.worktree_path.to_string_lossy(),
-        ])?;
+    let cleanup = (|| {
+        let wt_path = state.info.worktree_path.to_string_lossy();
+        if force {
+            run_git(["worktree", "remove", "--force", &wt_path])?;
+        } else {
+            // Without force, git refuses to remove a worktree that has
+            // modified or untracked files, so nothing is silently lost.
+            run_git(["worktree", "remove", &wt_path])?;
+        }
         // The merge used `--squash`, which never advances the branch ref, so
         // the squash commit is not a descendant of the branch tip and `-d`
-        // ("fully merged") almost never applies. Verify patch-equivalence
-        // instead and delete unconditionally — non-force still refuses via
-        // `worktree remove` above when the worktree itself is dirty.
+        // ("fully merged") almost never applies. Delete with `-D`; the
+        // safety net for the non-force path is the `worktree remove` above,
+        // which refuses a dirty worktree.
         run_git(["branch", "-D", &state.info.branch])?;
         Ok::<(), String>(())
     })();
 
-    if let Err(e) = &result {
+    if let Err(e) = &cleanup {
         tracing::error!(
             branch = %state.info.branch,
             error = %e,
             "worktree complete_merge: cleanup failed"
         );
-        // Guard drops here, restoring the caller's original directory.
-        return result;
     }
 
-    if state.stashed
-        && let Err(e) = run_git(["stash", "pop"])
-    {
+    // Always restore changes stashed by `try_merge`, even when cleanup
+    // failed: returning early would leave the user's edits hidden in the
+    // stash.
+    let pop = if state.stashed {
+        run_git(["stash", "pop"])
+    } else {
+        Ok(String::new())
+    };
+    if let Err(e) = &pop {
         tracing::error!(
             branch = %state.info.branch,
             error = %e,
             "worktree complete_merge: failed to pop stash; \
                  changes may be lost; try `git stash pop` manually"
         );
-        // Stay in the main repo so the user can inspect the stash.
-        guard.orig_dir = state.info.main_repo_path.clone();
-        return Err(format!(
-            "merge succeeded and worktree was removed, but stash pop failed: {}. \
-                 Your changes are in the stash; run `git stash pop` manually.",
-            e
-        ));
     }
-    // Success: stay in the main repo — the worktree directory is gone.
+
+    // Stay in the main repo: on success the worktree directory is gone, and
+    // on failure the user needs to inspect the repo (and maybe the stash).
     guard.orig_dir = state.info.main_repo_path.clone();
 
-    result
+    match (cleanup, pop) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Err(e), Ok(_)) => Err(e),
+        (Ok(()), Err(p)) => Err(format!(
+            "merge succeeded and worktree was removed, but stash pop failed: {}. \
+                 Your changes are in the stash; run `git stash pop` manually.",
+            p
+        )),
+        (Err(e), Err(p)) => Err(format!(
+            "{}; additionally, stash pop failed: {}. \
+                 Your changes are in the stash; run `git stash pop` manually.",
+            e, p
+        )),
+    }
 }
 
 /// Best-effort cleanup of a worktree after a merge. Safe to call even if the

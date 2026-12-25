@@ -104,7 +104,7 @@ Session is serialized to JSON files in `$XDG_DATA_HOME/zerostack/sessions/`. Cha
 
 | Crate | Use |
 |---|---|
-| `rig 0.39` | Agent framework: prompt hooks, tool system, streaming, provider clients (OpenAI, Anthropic, Gemini, Ollama, OpenRouter) |
+| `rig 0.47` | Agent framework: prompt hooks, tool system, streaming, provider clients (OpenAI, Anthropic, Gemini, Ollama, OpenRouter) |
 | `clap 4` | Derive-based CLI argument parsing (`src/cli.rs:9`) |
 | `crossterm 0.29` | Terminal raw mode, color, cursor, mouse, paste events — TUI foundation |
 | `tokio 1` | Async runtime (current_thread default), channels (`mpsc`), process, fs |
@@ -118,7 +118,7 @@ Session is serialized to JSON files in `$XDG_DATA_HOME/zerostack/sessions/`. Cha
 | `mimalloc` | Global allocator (size + speed) |
 | `compact_str`, `smallvec` | Heap-efficient small-string/small-vector types |
 
-Optional (`mcp` feature): `rmcp 2.0` (MCP client with child-process + HTTP transport). Optional (`acp` feature): `agent-client-protocol 1.0.1`, `blocking`. Optional (`multimodal` feature): `rig/image`; `pdf` feature adds `rig/pdf` (implies `multimodal`). `advisor` and `hooks` are pure-logic features, no extra dependencies.
+Optional (`mcp` feature): `rmcp 3` (MCP client with child-process + HTTP transport). Optional (`acp` feature): `agent-client-protocol 5` (ACP protocol v1), `blocking`. Optional (`multimodal` feature): `base64` (rig's image/document message types are unconditional since 0.47); `pdf` feature adds `rig/pdf` (implies `multimodal`). `advisor` and `hooks` are pure-logic features, no extra dependencies.
 
 ## Entry Points
 

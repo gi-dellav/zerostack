@@ -7,7 +7,7 @@ mod hooks;
 // `pub`: the headless [`Engine`](crate::engine::Engine) spawns the same
 // deferred AGENTS.md-creation prompt as the TUI.
 pub mod init;
-mod memory;
+pub(crate) mod memory;
 mod outcome;
 mod providers;
 // `pub`: the headless [`Engine`](crate::engine::Engine) spawns the same
@@ -24,6 +24,7 @@ use smallvec::SmallVec;
 
 use crate::cli::Cli;
 use crate::config::Config;
+use crate::config::types::ReasoningLevel;
 use crate::context::ContextFiles;
 use crate::permission::ask::AskSender;
 use crate::permission::checker::PermCheck;
@@ -48,7 +49,7 @@ pub struct SlashCtx<'a> {
     pub cfg: &'a Config,
     pub context: &'a mut ContextFiles,
     pub show_reasoning: &'a mut bool,
-    pub reasoning_enabled: &'a mut bool,
+    pub reasoning: &'a mut Option<ReasoningLevel>,
     pub is_running: &'a mut bool,
     pub input: &'a mut InputEditor,
     pub permission: &'a Option<PermCheck>,
@@ -85,7 +86,7 @@ impl SlashCtx<'_> {
         }
         let new_agent = self
             .agent_build_ctx()
-            .rebuild_agent(&self.session.model, *self.reasoning_enabled)
+            .rebuild_agent(&self.session.model, *self.reasoning)
             .await;
         *self.agent = Some(new_agent);
     }
@@ -93,7 +94,7 @@ impl SlashCtx<'_> {
     pub async fn rebuild_agent_with_client(
         &mut self,
         provider: &str,
-        new_reasoning: bool,
+        new_reasoning: Option<ReasoningLevel>,
     ) -> Result<(), anyhow::Error> {
         *self.client = crate::provider::create_client(
             provider,
@@ -137,7 +138,7 @@ impl SlashCtx<'_> {
 
         if provider_changed {
             match self
-                .rebuild_agent_with_client(&qmc.provider, *self.reasoning_enabled)
+                .rebuild_agent_with_client(&qmc.provider, *self.reasoning)
                 .await
             {
                 Ok(()) => {
@@ -162,7 +163,7 @@ impl SlashCtx<'_> {
             }
             let new_agent = self
                 .agent_build_ctx()
-                .rebuild_agent(&new_model, *self.reasoning_enabled)
+                .rebuild_agent(&new_model, *self.reasoning)
                 .await;
             *self.agent = Some(new_agent);
         }
@@ -194,7 +195,7 @@ pub(crate) async fn apply_prompt_model(
     prompt_name: &str,
     ui: &mut UiContext<'_>,
     agent: &mut Option<AnyAgent>,
-    reasoning_enabled: bool,
+    reasoning: Option<ReasoningLevel>,
     renderer: &mut Renderer,
 ) -> bool {
     let qm_name = match ui.cfg.resolve_prompt_model(prompt_name) {
@@ -244,7 +245,7 @@ pub(crate) async fn apply_prompt_model(
     }
     *agent = Some(
         ui.agent_build_ctx()
-            .rebuild_agent(&new_model, reasoning_enabled)
+            .rebuild_agent(&new_model, reasoning)
             .await,
     );
 
@@ -313,7 +314,7 @@ pub async fn handle_compress(
     agent: &mut Option<AnyAgent>,
     renderer: &mut Renderer,
     ui: &mut UiContext<'_>,
-    reasoning_enabled: bool,
+    reasoning: Option<ReasoningLevel>,
 ) -> anyhow::Result<()> {
     // Mirror the auto-compaction trigger's reserve exactly (including memory's
     // effective_reserve) so the budget gate here can never disagree with the
@@ -385,7 +386,7 @@ pub async fn handle_compress(
 
     *agent = Some(
         ui.agent_build_ctx()
-            .rebuild_agent(&ui.session.model, reasoning_enabled)
+            .rebuild_agent(&ui.session.model, reasoning)
             .await,
     );
 
@@ -424,7 +425,7 @@ pub async fn handle_slash(
         cfg: ui.cfg,
         context: ui.context,
         show_reasoning: &mut slash.show_reasoning,
-        reasoning_enabled: &mut slash.reasoning_enabled,
+        reasoning: &mut slash.reasoning,
         is_running: &mut run.is_running,
         input,
         permission: &ui.permission,

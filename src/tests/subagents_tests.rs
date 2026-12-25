@@ -178,4 +178,109 @@ mod tests {
         let heading_line = combined.lines().next().unwrap();
         assert!(heading_line.len() <= "## Task 1: ".len() + 60);
     }
+
+    // -----------------------------------------------------------------------
+    // Subagent tools share the parent's permission checker
+    // -----------------------------------------------------------------------
+
+    fn subagent_checker(
+        config: crate::permission::PermissionConfig,
+        mode: crate::permission::SecurityMode,
+    ) -> crate::permission::checker::PermCheck {
+        std::sync::Arc::new(std::sync::Mutex::new(
+            crate::permission::checker::PermissionChecker::new(
+                &crate::permission::PermissionConfigs::from(config),
+                mode,
+                Some(std::path::PathBuf::from("/nonexistent-zs-subagent-proj")),
+                None,
+            ),
+        ))
+    }
+
+    fn tool_named<'a>(
+        tools: &'a [rig::tool::DynamicTool],
+        name: &str,
+    ) -> &'a rig::tool::DynamicTool {
+        tools
+            .iter()
+            .find(|t| t.name().as_str() == name)
+            .unwrap_or_else(|| panic!("subagent tool {name} missing"))
+    }
+
+    #[tokio::test]
+    async fn subagent_tools_apply_parent_deny_rules() {
+        use crate::permission::{Action, PermissionConfig, SecurityMode, ToolPerm};
+        let config = PermissionConfig {
+            read: Some(ToolPerm::Simple(Action::Deny)),
+            list_dir: Some(ToolPerm::Simple(Action::Deny)),
+            ..PermissionConfig::default()
+        };
+        let perm = subagent_checker(config, SecurityMode::Yolo);
+        let tools = crate::extras::subagents::builder::subagent_file_tools(
+            Some(perm),
+            1024,
+            100,
+            10,
+            10,
+            None,
+        );
+        for (name, args) in [
+            ("read", serde_json::json!({"path": "Cargo.toml"})),
+            ("grep", serde_json::json!({"pattern": "x", "path": "."})),
+            (
+                "find_files",
+                serde_json::json!({"pattern": "x", "path": "."}),
+            ),
+            ("list_dir", serde_json::json!({"path": "."})),
+        ] {
+            let out = tool_named(&tools, name).run(args).await;
+            let text = match out {
+                Err(e) => format!("{} {:?}", e.message(), e.model_feedback()),
+                Ok(o) => format!("{o:?}"),
+            };
+            assert!(
+                text.contains("Permission denied"),
+                "{name} must be denied by the parent's rules, got {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_tools_treat_ask_as_deny() {
+        use crate::permission::{PermissionConfig, SecurityMode};
+        // Standard mode: reading outside the project is `Ask`. Subagents have
+        // no ask channel, so the read is refused.
+        let perm = subagent_checker(PermissionConfig::default(), SecurityMode::Standard);
+        let tools = crate::extras::subagents::builder::subagent_file_tools(
+            Some(perm),
+            1024,
+            100,
+            10,
+            10,
+            None,
+        );
+        let out = tool_named(&tools, "read")
+            .run(serde_json::json!({"path": "/etc/hostname"}))
+            .await;
+        let text = match out {
+            Err(e) => format!("{} {:?}", e.message(), e.model_feedback()),
+            Ok(o) => format!("{o:?}"),
+        };
+        assert!(
+            text.contains("needs user approval"),
+            "external read must be refused in a subagent, got {text}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Missing config is an error, not a panic (ACP used to skip init())
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn with_config_before_init_is_a_tool_error() {
+        // No test calls `subagents::init`, so the config is never set here.
+        let result = crate::extras::subagents::with_config(|cfg| cfg.max_turns);
+        let err = result.expect_err("config is not initialized in tests");
+        assert!(err.to_string().contains("not initialized"));
+    }
 }

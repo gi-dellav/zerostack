@@ -1,6 +1,7 @@
 pub(crate) mod bash;
 pub(crate) mod crc;
 pub(crate) mod edit;
+pub(crate) mod edit_patch;
 pub(crate) mod find_files;
 pub(crate) mod grep;
 pub(crate) mod list_dir;
@@ -11,7 +12,7 @@ pub(crate) mod read;
 pub(crate) mod todo;
 pub(crate) mod write;
 
-pub(crate) use normalize::{levenshtein_similarity, normalize_whitespace};
+pub(crate) use normalize::{NormalizedText, levenshtein_similarity, normalize_whitespace};
 
 use std::sync::Mutex;
 
@@ -30,7 +31,7 @@ pub fn edit_system() -> EditSystem {
     *EDIT_SYSTEM.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-static DENY_REPEATED_READS: Mutex<bool> = Mutex::new(true);
+static DENY_REPEATED_READS: Mutex<bool> = Mutex::new(false);
 
 pub(crate) fn set_deny_repeated_reads(v: bool) {
     *DENY_REPEATED_READS
@@ -44,15 +45,35 @@ pub(crate) fn deny_repeated_reads() -> bool {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-static READ_TRACKER: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+struct ReadRecord {
+    path: String,
+    offset: usize,
+    limit: usize,
+    fingerprint: u32,
+}
 
-pub(crate) fn track_read(path: &str, offset: usize, limit: usize) -> Option<String> {
+static READ_TRACKER: Mutex<Vec<ReadRecord>> = Mutex::new(Vec::new());
+
+pub(crate) fn track_read(
+    path: &str,
+    offset: usize,
+    limit: usize,
+    fingerprint: u32,
+) -> Option<String> {
     if !deny_repeated_reads() {
         return None;
     }
     let mut tracker = READ_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (path.to_string(), offset, limit);
-    if tracker.contains(&key) {
+    if tracker
+        .iter()
+        .any(|r| r.path == path && r.fingerprint != fingerprint)
+    {
+        tracker.retain(|r| r.path != path);
+    }
+    if tracker
+        .iter()
+        .any(|r| r.path == path && r.offset == offset && r.limit == limit)
+    {
         let end = (offset + limit).saturating_sub(1);
         Some(format!(
             "read blocked: {path} (lines {}-{}) was already read and has not been modified since. Use the previous result or read a different section.",
@@ -60,18 +81,24 @@ pub(crate) fn track_read(path: &str, offset: usize, limit: usize) -> Option<Stri
             if end > 0 { end } else { offset + 1 }
         ))
     } else {
-        tracker.push(key);
+        tracker.push(ReadRecord {
+            path: path.to_string(),
+            offset,
+            limit,
+            fingerprint,
+        });
         None
     }
 }
 
 pub(crate) fn untrack_read_path(path: &str) {
     let mut tracker = READ_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.retain(|(p, _, _)| p != path);
+    tracker.retain(|r| r.path != path);
 }
 
 pub use bash::BashTool;
 pub use edit::EditTool;
+pub use edit_patch::EditPatchTool;
 pub use find_files::FindFilesTool;
 pub use grep::GrepTool;
 pub use list_dir::ListDirTool;
@@ -133,6 +160,14 @@ pub struct EditArgs {
     pub edits: Option<Vec<EditOp>>,
 }
 
+#[derive(Deserialize)]
+pub struct EditPatchArgs {
+    pub path: String,
+    pub patch: String,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct EditBlock {
     pub search: String,
@@ -170,6 +205,13 @@ pub struct FindFilesArgs {
 pub struct ListDirArgs {
     pub path: Option<String>,
 }
+
+/// Returned when a permission check yields `Ask` but no one can be asked:
+/// headless runs without an ask channel, and explore subagents (which share
+/// the parent's rules but never prompt).
+pub(crate) const NO_ASK_CHANNEL_DENIAL: &str = "Permission denied (non-interactive mode): \
+this action needs user approval, which is unavailable here (headless run or subagent). \
+Ask the user, or let the main agent perform it.";
 
 async fn handle_ask_inner(
     ask_tx: &AskSender,
@@ -220,9 +262,7 @@ pub async fn check_perm(
         }
         CheckResult::Ask => {
             let Some(tx) = ask_tx else {
-                return Err(ToolError::Msg(
-                    "Permission denied (non-interactive mode)".to_string(),
-                ));
+                return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
             };
             handle_ask_inner(tx, perm, tool, input_key).await?;
             Ok(None)
@@ -230,18 +270,23 @@ pub async fn check_perm(
     }
 }
 
-pub async fn check_perm_path(
+/// `check_perm` for one bash segment. When `force` is set (the segment
+/// substitutes a command, redirects output to a file, or runs through a
+/// wrapper), an allow verdict is escalated by [`bash::apply_forced_ask`]:
+/// deny still wins.
+pub async fn check_perm_bash(
     permission: &Option<PermCheck>,
     ask_tx: &Option<AskSender>,
-    tool: &str,
-    path: &str,
+    input_key: &str,
+    force: bash::Force,
+    write_targets: &[Option<String>],
 ) -> Result<Option<String>, ToolError> {
     let Some(perm) = permission else {
         return Ok(None);
     };
     let result = {
         let mut guard = perm.lock().unwrap_or_else(|e| e.into_inner());
-        guard.check_path(tool, path)
+        bash::decide_bash_check(&mut guard, input_key, force, write_targets)
     };
     match result {
         CheckResult::Allowed => Ok(None),
@@ -254,6 +299,45 @@ pub async fn check_perm_path(
                 return Err(ToolError::Msg(
                     "Permission denied (non-interactive mode)".to_string(),
                 ));
+            };
+            handle_ask_inner(tx, perm, "bash", input_key).await?;
+            Ok(None)
+        }
+    }
+}
+
+pub async fn check_perm_path(
+    permission: &Option<PermCheck>,
+    ask_tx: &Option<AskSender>,
+    tool: &str,
+    path: &str,
+) -> Result<Option<String>, ToolError> {
+    resolve_path_check(permission, ask_tx, tool, path, |c| c.check_path(tool, path)).await
+}
+
+async fn resolve_path_check(
+    permission: &Option<PermCheck>,
+    ask_tx: &Option<AskSender>,
+    tool: &str,
+    path: &str,
+    check: impl FnOnce(&mut crate::permission::checker::PermissionChecker) -> CheckResult,
+) -> Result<Option<String>, ToolError> {
+    let Some(perm) = permission else {
+        return Ok(None);
+    };
+    let result = {
+        let mut guard = perm.lock().unwrap_or_else(|e| e.into_inner());
+        check(&mut guard)
+    };
+    match result {
+        CheckResult::Allowed => Ok(None),
+        CheckResult::AllowedWithCoaching(msg) => Ok(Some(msg)),
+        CheckResult::Denied(reason) => {
+            Err(ToolError::Msg(format!("Permission denied: {}", reason)))
+        }
+        CheckResult::Ask => {
+            let Some(tx) = ask_tx else {
+                return Err(ToolError::Msg(NO_ASK_CHANNEL_DENIAL.to_string()));
             };
             handle_ask_inner(tx, perm, tool, path).await?;
             Ok(None)

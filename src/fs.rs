@@ -170,3 +170,154 @@ pub fn expand_tilde_with_home(s: &str, home: Option<&Path>) -> String {
     }
     s.to_string()
 }
+
+/// Synchronous atomic write with a collision-free temp file.
+///
+/// Writes `contents` to a uniquely named temp file in the same directory as
+/// `path` (`.<name>.zswrite.<pid>.<uuid>.tmp`), fsyncs it, then renames it over
+/// `path`. Unlike a fixed `<path>.tmp` name, two processes (or threads) saving
+/// the same file at once can never write into, or rename away, each other's
+/// temp file: the last rename wins with a complete file.
+///
+/// The parent directory is created if missing. Symlinks are written through,
+/// like [`atomic_write`].
+///
+/// `mode` (Unix only) sets the permission bits of the new file. The temp file
+/// is *created* with that mode, so the content is never visible with looser
+/// permissions, even for a moment; replacing the file also tightens an existing
+/// file that had looser bits. With `None`, an existing file's permissions are
+/// preserved and a new file gets the umask default. On non-Unix platforms
+/// `mode` is ignored.
+pub fn atomic_write_sync(
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let resolved = resolve_symlink_target_sync(path);
+    let path = resolved.as_path();
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&dir)?;
+
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
+    let tmp_path = dir.join(format!(
+        ".{name}.zswrite.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(m);
+    }
+
+    let write_result = (|| {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(contents.as_ref())?;
+        // The create mode is filtered by the umask; set the exact bits.
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(m))?;
+        }
+        if mode.is_none()
+            && let Ok(meta) = std::fs::metadata(path)
+        {
+            let _ = f.set_permissions(meta.permissions());
+        }
+        f.sync_all()?;
+        Ok::<(), std::io::Error>(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    // Persist the rename itself (best effort; not supported everywhere).
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Sidecar lock path for `path`: `<path>.lock` (e.g. `MEMORY.md.lock`).
+pub fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// An advisory exclusive lock on `<path>.lock`, held until dropped.
+///
+/// Used around read-modify-write cycles on shared files (the global chat
+/// history, memory files) so concurrent zerostack processes serialize instead
+/// of losing each other's updates. The lock is advisory: it only coordinates
+/// writers that also take it. Dropping the guard (including on early return
+/// or panic) closes the handle, which releases the lock. The sidecar file is
+/// left in place: removing it would race with another process opening it.
+#[derive(Debug)]
+pub struct FileLock {
+    _file: std::fs::File,
+}
+
+/// Block until the exclusive lock for `path` is acquired. See [`FileLock`].
+pub fn lock_exclusive(path: &Path) -> std::io::Result<FileLock> {
+    let lock_path = lock_path_for(path);
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(FileLock { _file: file })
+}
+
+/// Run `f` while holding [`lock_exclusive`] on `path`.
+pub fn with_file_lock<T, E>(path: &Path, f: impl FnOnce() -> Result<T, E>) -> Result<T, E>
+where
+    E: From<std::io::Error>,
+{
+    let _lock = lock_exclusive(path)?;
+    f()
+}
+
+/// Synchronous counterpart of [`resolve_symlink_target`].
+fn resolve_symlink_target_sync(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&current) {
+                Ok(target) => {
+                    current = if target.is_absolute() {
+                        target
+                    } else if let Some(parent) = current.parent() {
+                        parent.join(target)
+                    } else {
+                        target
+                    };
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    current
+}

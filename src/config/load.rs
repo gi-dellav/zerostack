@@ -12,15 +12,15 @@ use crate::config::{
 use crate::extras::mcp::config::McpServerConfig;
 use crate::session::storage;
 
-/// Write `content` to `path` atomically via temp-file + rename.
+/// Permission bits for the config file: it can hold API keys, so it is
+/// readable by its owner only.
+pub const CONFIG_FILE_MODE: u32 = 0o600;
+
+/// Write `content` to `path` atomically (unique temp file + fsync + rename),
+/// with mode 0600 on Unix. Replacing the file also tightens an existing
+/// config that was created world-readable by older versions.
 fn atomic_config_write(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::fs::atomic_write_sync(path, content, Some(CONFIG_FILE_MODE))
 }
 
 /// Candidate config filenames, in priority order within each search dir.
@@ -115,17 +115,7 @@ pub fn save_quick_model(
     output_token_cost: f64,
 ) -> std::io::Result<()> {
     let path = resolve_config_path();
-    let mut cfg: Config = if path.exists() {
-        let content = std::fs::read_to_string(&path)?;
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("toml") => toml::from_str(&content).map_err(std::io::Error::other)?,
-            // YAML is a superset of JSON, so this also accepts legacy
-            // `config.json` files transparently.
-            _ => serde_yaml_ng::from_str::<Config>(&content).map_err(std::io::Error::other)?,
-        }
-    } else {
-        Config::default()
-    };
+    let mut cfg = read_config_file(&path)?;
 
     let quick_models = cfg.quick_models.get_or_insert_with(HashMap::new);
     quick_models.insert(
@@ -142,21 +132,32 @@ pub fn save_quick_model(
         },
     );
 
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid config path")
-    })?;
-    std::fs::create_dir_all(parent)?;
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("toml") => {
-            let content = toml::to_string(&cfg).map_err(std::io::Error::other)?;
-            atomic_config_write(&path, &content)?;
-        }
-        _ => {
-            let content = serde_yaml_ng::to_string(&cfg).map_err(std::io::Error::other)?;
-            atomic_config_write(&path, &content)?;
-        }
+    write_config_file(&path, &cfg)
+}
+
+/// Parse the config file at `path` as-is (no project-local override, no CLI
+/// flags, no injected MCP defaults). A missing file reads as the default.
+fn read_config_file(path: &Path) -> io::Result<Config> {
+    if !path.exists() {
+        return Ok(Config::default());
     }
-    Ok(())
+    let content = std::fs::read_to_string(path)?;
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("toml") => toml::from_str(&content).map_err(io::Error::other),
+        // YAML is a superset of JSON, so this also accepts legacy
+        // `config.json` files transparently.
+        _ => serde_yaml_ng::from_str::<Config>(&content).map_err(io::Error::other),
+    }
+}
+
+/// Serialize `cfg` in the format implied by `path`'s extension and write it
+/// atomically with owner-only permissions.
+fn write_config_file(path: &Path, cfg: &Config) -> io::Result<()> {
+    let content = match path.extension().and_then(|e| e.to_str()) {
+        Some("toml") => toml::to_string(cfg).map_err(io::Error::other)?,
+        _ => serde_yaml_ng::to_string(cfg).map_err(io::Error::other)?,
+    };
+    atomic_config_write(path, &content)
 }
 
 fn rich_default_config() -> Config {
@@ -332,7 +333,7 @@ pub fn load() -> (Config, bool) {
         if path.extension().and_then(|e| e.to_str()) == Some("toml")
             && let Ok(content) = toml::to_string(&default)
         {
-            std::fs::write(&path, content).ok();
+            atomic_config_write(&path, &content).ok();
         }
         default
     } else {
@@ -572,32 +573,129 @@ pub fn inject_mcp_defaults(cfg: &mut Config) {
     cfg.mcp_servers = Some(servers);
 }
 
-pub fn save_config(cfg: &Config) -> io::Result<()> {
-    #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
-    let mut cfg = cfg.clone();
+/// Drop the built-in MCP servers that `inject_mcp_defaults` adds at load
+/// time: they are derived from the `enable-*-mcp` flags and never stored.
+#[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
+fn strip_injected_mcp_defaults(cfg: &mut Config) {
     #[cfg(feature = "mcp")]
-    {
-        if let Some(ref mut servers) = cfg.mcp_servers {
-            servers.remove("Exa Web Search");
-            servers.remove("Context7");
-            servers.remove("Grep.app");
-        }
+    if let Some(ref mut servers) = cfg.mcp_servers {
+        servers.remove("Exa Web Search");
+        servers.remove("Context7");
+        servers.remove("Grep.app");
     }
+}
+
+/// Write `cfg` to the global config file, replacing it entirely.
+///
+/// Callers holding a config produced by [`load`] (which merges the
+/// project-local override) or modified by CLI flags should use
+/// [`save_config_changes`] instead, so those values do not leak into the
+/// global file.
+#[cfg(test)]
+pub fn save_config(cfg: &Config) -> io::Result<()> {
+    let mut cfg = cfg.clone();
+    strip_injected_mcp_defaults(&mut cfg);
     let path = resolve_config_path();
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;
-    std::fs::create_dir_all(parent)?;
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("toml") => {
-            let content = toml::to_string(&cfg).map_err(io::Error::other)?;
-            atomic_config_write(&path, &content)?;
-        }
-        _ => {
-            let content = serde_yaml_ng::to_string(&cfg).map_err(io::Error::other)?;
-            atomic_config_write(&path, &content)?;
-        }
-    }
+    write_config_file(&path, &cfg)?;
     tracing::debug!("config saved to {}", path.display());
     Ok(())
+}
+
+/// Persist only what changed between `before` and `after` to the global
+/// config file.
+///
+/// `before`/`after` are the effective config (global file + project-local
+/// `.zerostack/config.toml` + `--mcp` CLI servers + injected MCP defaults)
+/// before and after an interactive edit such as `--setup` or the first-startup
+/// MCP prompt. The global file is re-read from disk and only the keys whose
+/// value differs between the two are applied to it, recursing into tables
+/// (`custom_providers`, `quick_models`, `mcp_servers`, ...) so an edit to one
+/// entry does not copy the other, locally-sourced entries. Keys removed in
+/// `after` are removed from the file. Everything else in the global file is
+/// left exactly as it was.
+pub fn save_config_changes(before: &Config, after: &Config) -> io::Result<()> {
+    let path = resolve_config_path();
+    let global = read_config_file(&path)?;
+    let merged = apply_config_changes(&global, before, after)?;
+    write_config_file(&path, &merged)?;
+    tracing::debug!("config changes saved to {}", path.display());
+    Ok(())
+}
+
+/// Pure core of [`save_config_changes`]: apply the `before` -> `after` delta
+/// to `global` and return the result (with injected MCP defaults stripped).
+pub fn apply_config_changes(
+    global: &Config,
+    before: &Config,
+    after: &Config,
+) -> io::Result<Config> {
+    let to_json = |c: &Config| serde_json::to_value(c).map_err(io::Error::other);
+    let mut global_json = to_json(global)?;
+    apply_json_delta(&mut global_json, &to_json(before)?, &to_json(after)?);
+    let mut merged: Config = serde_json::from_value(global_json).map_err(io::Error::other)?;
+    strip_injected_mcp_defaults(&mut merged);
+    Ok(merged)
+}
+
+/// Apply the difference between `before` and `after` onto `target`.
+///
+/// Objects are compared key by key; any other value that differs replaces the
+/// target's value wholesale, and keys removed in `after` are removed. The
+/// recursion goes into a nested object when `target` already holds an object
+/// there, and also (creating it) for the top-level tables, so a new entry in
+/// e.g. `custom_providers` is written without the entries that only exist in
+/// the project-local file. Deeper than that, an entry missing from `target` is
+/// copied whole, so it is always complete.
+fn apply_json_delta(
+    target: &mut serde_json::Value,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) {
+    apply_json_delta_at(target, before, after, 0);
+}
+
+fn apply_json_delta_at(
+    target: &mut serde_json::Value,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    depth: usize,
+) {
+    use serde_json::Value;
+    if before == after {
+        return;
+    }
+    let (Value::Object(b), Value::Object(a)) = (before, after) else {
+        *target = after.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(Default::default());
+    }
+    let Value::Object(t) = target else {
+        return;
+    };
+    for (k, av) in a {
+        let bv = b.get(k);
+        if bv == Some(av) {
+            continue;
+        }
+        let recurse = match (bv, t.get(k)) {
+            (Some(Value::Object(_)), Some(Value::Object(_))) => av.is_object(),
+            (Some(Value::Object(_)), None) => av.is_object() && depth == 0,
+            _ => false,
+        };
+        if recurse {
+            let slot = t
+                .entry(k.clone())
+                .or_insert_with(|| Value::Object(Default::default()));
+            apply_json_delta_at(slot, bv.unwrap_or(&Value::Null), av, depth + 1);
+        } else {
+            t.insert(k.clone(), av.clone());
+        }
+    }
+    for k in b.keys() {
+        if !a.contains_key(k) {
+            t.remove(k);
+        }
+    }
 }

@@ -19,6 +19,7 @@ use crate::agent::builder::{self, AgentBuild};
 use crate::agent::prompt;
 use crate::agent::runner::{self, AgentRunner};
 use crate::auth::{AuthResolver, ProviderKind};
+use crate::chatgpt;
 use crate::config::{ApiStyle, Config, CustomProviderConfig};
 #[cfg(any(feature = "hooks", feature = "subagents"))]
 use crate::event::AgentEvent;
@@ -39,9 +40,9 @@ pub fn resolve_provider_config(
     custom_providers: &HashMap<String, CustomProviderConfig>,
 ) -> anyhow::Result<ProviderConfig> {
     if let Some(custom) = custom_providers.get(name) {
-        let kind = ProviderKind::from_name(&custom.provider_type).ok_or_else(|| {
+        let kind = ProviderKind::custom_type(&custom.provider_type).ok_or_else(|| {
             anyhow::anyhow!(
-                "Unknown provider type: {}. Run `zerostack --setup` to configure providers.",
+                "Unknown or unsupported custom provider type: {}. Run `zerostack --setup` to configure providers.",
                 custom.provider_type
             )
         })?;
@@ -54,7 +55,7 @@ pub fn resolve_provider_config(
     }
     let kind = ProviderKind::from_name(name).ok_or_else(|| {
         anyhow::anyhow!(
-            "Unknown provider: '{}'. Supported: openrouter, openai, anthropic, gemini, ollama, opencode-zen, opencode-go. Run `zerostack --setup` to configure providers.",
+            "Unknown provider: '{}'. Supported: openrouter, openai, chatgpt, anthropic, gemini, ollama, opencode-zen, opencode-go. Run `zerostack --setup` to configure providers.",
             name
         )
     })?;
@@ -113,6 +114,9 @@ pub(crate) fn default_model_for_provider(
     let m = match provider {
         "anthropic" => "claude-sonnet-4-6",
         "openai" => "gpt-5.1",
+        "chatgpt" if !cfg.custom_providers_map().contains_key(provider) => {
+            return Some((chatgpt::default_model(), Some((0.0, 0.0))));
+        }
         "gemini" | "google" => "gemini-2.5-pro",
         "openrouter" => "openrouter/auto", // OpenRouter's always-valid auto-router
         "ollama" => "llama3.1",
@@ -152,14 +156,15 @@ pub fn set_opencode_session_id(id: &str) {
     let _ = OPENCODE_SESSION_ID.set(id.to_string());
 }
 
-fn opencode_session_id() -> String {
+/// The stable id of this conversation, for backends that route by one.
+pub(crate) fn conversation_id() -> String {
     OPENCODE_SESSION_ID
         .get_or_init(|| uuid::Uuid::new_v4().to_string())
         .clone()
 }
 
 /// Value for [`OPENCODE_SESSION_HEADER`]. Pure for tests; the live id
-/// comes from [`opencode_session_id`]. Fallible only in theory (both id
+/// comes from [`conversation_id`]. Fallible only in theory (both id
 /// sources are UUIDs).
 pub(crate) fn opencode_session_header_value(id: &str) -> anyhow::Result<HeaderValue> {
     HeaderValue::from_str(id).map_err(|e| anyhow::anyhow!("invalid OpenCode session id: {e}"))
@@ -167,7 +172,7 @@ pub(crate) fn opencode_session_header_value(id: &str) -> anyhow::Result<HeaderVa
 
 /// Value for [`OPENCODE_SESSION_HEADER`] for this conversation.
 pub(crate) fn opencode_session_header() -> anyhow::Result<HeaderValue> {
-    opencode_session_header_value(&opencode_session_id())
+    opencode_session_header_value(&conversation_id())
 }
 
 /// Which API shape an OpenCode (Zen/Go) model is served on. One provider id
@@ -261,6 +266,8 @@ pub enum AnyClient {
     Ollama(ollama::Ollama),
     OpencodeZen(OpencodeClient),
     OpencodeGo(OpencodeClient),
+    /// ChatGPT subscription, signed in per request (see `crate::chatgpt`).
+    ChatGpt(chatgpt::ChatGptClient),
 }
 
 /// An OpenCode gateway client (Zen or Go): one rig client per transport the
@@ -346,6 +353,7 @@ impl AnyClient {
             AnyClient::Ollama(_) => "ollama",
             AnyClient::OpencodeZen(_) => "opencode-zen",
             AnyClient::OpencodeGo(_) => "opencode-go",
+            AnyClient::ChatGpt(_) => "chatgpt",
         }
     }
 
@@ -372,6 +380,10 @@ impl AnyClient {
             AnyClient::Gemini(c) => AnyModel::Gemini(c.completion(name).erase()),
             AnyClient::Ollama(c) => AnyModel::Ollama(c.completion(name).erase()),
             AnyClient::OpencodeZen(c) | AnyClient::OpencodeGo(c) => c.completion_model(name),
+            // The Codex backend speaks only the Responses route.
+            AnyClient::ChatGpt(c) => {
+                AnyModel::OpenAI(OpenAiModel::Responses(c.openai.completion(name).erase()))
+            }
         }
     }
 
@@ -395,7 +407,7 @@ impl AnyClient {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ModelEntry {
     pub id: String,
     pub display: String,
@@ -537,6 +549,7 @@ impl AnyClient {
             AnyClient::OpencodeZen(c) | AnyClient::OpencodeGo(c) => {
                 c.responses.list_models().await?
             }
+            AnyClient::ChatGpt(c) => return c.list_models().await,
         };
         Ok(list.iter().map(ModelEntry::from_rig).collect())
     }
@@ -902,10 +915,12 @@ impl AnyAgent {
         // `--loop` iteration/active state; see `runner::run_print`. `None`
         // for plain `-p` one-shot runs.
         #[cfg(feature = "hooks")] loop_info: Option<LoopInfo>,
+        // Mid-turn compaction ceiling; `None` keeps the historical behavior.
+        ceiling: Option<runner::MidTurnCeiling>,
     ) -> anyhow::Result<runner::PrintOutcome> {
         match self {
             AnyAgent::OpenRouter(a) => {
-                runner::run_print(
+                runner::run_print_with_ceiling(
                     a,
                     prompt,
                     pure_stdout,
@@ -913,12 +928,13 @@ impl AnyAgent {
                     history,
                     #[cfg(feature = "hooks")]
                     loop_info,
+                    ceiling,
                 )
                 .await
             }
             AnyAgent::OpenAI(a) => match a {
                 OpenAiAgent::Responses(a) => {
-                    runner::run_print(
+                    runner::run_print_with_ceiling(
                         a,
                         prompt,
                         pure_stdout,
@@ -926,11 +942,12 @@ impl AnyAgent {
                         history,
                         #[cfg(feature = "hooks")]
                         loop_info,
+                        ceiling,
                     )
                     .await
                 }
                 OpenAiAgent::Completions(a) => {
-                    runner::run_print(
+                    runner::run_print_with_ceiling(
                         a,
                         prompt,
                         pure_stdout,
@@ -938,12 +955,13 @@ impl AnyAgent {
                         history,
                         #[cfg(feature = "hooks")]
                         loop_info,
+                        ceiling,
                     )
                     .await
                 }
             },
             AnyAgent::Anthropic(a) => {
-                runner::run_print(
+                runner::run_print_with_ceiling(
                     a,
                     prompt,
                     pure_stdout,
@@ -951,11 +969,12 @@ impl AnyAgent {
                     history,
                     #[cfg(feature = "hooks")]
                     loop_info,
+                    ceiling,
                 )
                 .await
             }
             AnyAgent::Gemini(a) => {
-                runner::run_print(
+                runner::run_print_with_ceiling(
                     a,
                     prompt,
                     pure_stdout,
@@ -963,11 +982,12 @@ impl AnyAgent {
                     history,
                     #[cfg(feature = "hooks")]
                     loop_info,
+                    ceiling,
                 )
                 .await
             }
             AnyAgent::Ollama(a) => {
-                runner::run_print(
+                runner::run_print_with_ceiling(
                     a,
                     prompt,
                     pure_stdout,
@@ -975,12 +995,13 @@ impl AnyAgent {
                     history,
                     #[cfg(feature = "hooks")]
                     loop_info,
+                    ceiling,
                 )
                 .await
             }
             #[cfg(test)]
             AnyAgent::Mock(a) => {
-                runner::run_print(
+                runner::run_print_with_ceiling(
                     a,
                     prompt,
                     pure_stdout,
@@ -988,6 +1009,7 @@ impl AnyAgent {
                     history,
                     #[cfg(feature = "hooks")]
                     loop_info,
+                    ceiling,
                 )
                 .await
             }
@@ -1214,15 +1236,19 @@ pub(crate) fn http_total_timeout(
     }
 }
 
+/// User agent of the HTTP clients zerostack configures.
+pub(crate) const USER_AGENT: &str = concat!(
+    "zerostack/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/gi-dellav/zerostack)"
+);
+
 /// Builder with the defaults every provider client shares: user agent,
 /// keepalive, pool sizing, and the connect cap. Reused by the MCP, OAuth, and
 /// gist-upload clients so those timeouts/headers stay in one place.
 pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .user_agent(format!(
-            "zerostack/{} (https://github.com/gi-dellav/zerostack)",
-            env!("CARGO_PKG_VERSION")
-        ))
+        .user_agent(USER_AGENT)
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8)
@@ -1422,7 +1448,7 @@ pub(crate) fn resolve_api_style(
 
 /// Wraps a configured `reqwest::Client` as rig's erased HTTP transport so a
 /// provider client sends through zerostack's pooled, per-purpose client.
-fn rig_http(http_client: reqwest::Client) -> rig::http_client::DynHttpClient {
+pub(crate) fn rig_http(http_client: reqwest::Client) -> rig::http_client::DynHttpClient {
     rig::http_client::DynHttpClient::new(rig::http_client::ReqwestClient::from(http_client))
 }
 
@@ -1495,6 +1521,7 @@ pub fn create_client(
             OPENCODE_GO_ROOT,
             "opencode-go",
         )?)),
+        ProviderKind::ChatGpt => Ok(AnyClient::ChatGpt(chatgpt::build_client()?)),
     }
 }
 
@@ -1574,29 +1601,36 @@ fn build_opencode_client(
     })
 }
 
-/// Builds an OpenAiModel (Responses / Completions) into the matching OpenAiAgent.
-async fn build_openai_agent(model: OpenAiModel, build: AgentBuild<'_>) -> OpenAiAgent {
-    match model {
-        OpenAiModel::Responses(m) => {
-            OpenAiAgent::Responses(builder::build_agent_inner(m, build).await)
-        }
-        OpenAiModel::Completions(m) => {
-            OpenAiAgent::Completions(builder::build_agent_inner(m, build).await)
-        }
-    }
+pub async fn build_agent(model: AnyModel, build: AgentBuild<'_>) -> AnyAgent {
+    build_configured_agent(model, build, std::convert::identity).await
 }
 
-pub async fn build_agent(model: AnyModel, build: AgentBuild<'_>) -> AnyAgent {
+pub async fn build_configured_agent(
+    model: AnyModel,
+    build: AgentBuild<'_>,
+    configure: impl FnOnce(rig::agent::AgentBuilder) -> rig::agent::AgentBuilder,
+) -> AnyAgent {
     match model {
         AnyModel::OpenRouter(m) => {
             let mut build = build;
             build.extra_body = merge_extra_body(m.extra, build.extra_body);
-            AnyAgent::OpenRouter(builder::build_agent_inner(m.model, build).await)
+            AnyAgent::OpenRouter(builder::build_agent_inner(m.model, build, configure).await)
         }
-        AnyModel::OpenAI(m) => AnyAgent::OpenAI(build_openai_agent(m, build).await),
-        AnyModel::Anthropic(m) => AnyAgent::Anthropic(builder::build_agent_inner(m, build).await),
-        AnyModel::Gemini(m) => AnyAgent::Gemini(builder::build_agent_inner(m, build).await),
-        AnyModel::Ollama(m) => AnyAgent::Ollama(builder::build_agent_inner(m, build).await),
+        AnyModel::OpenAI(OpenAiModel::Responses(m)) => AnyAgent::OpenAI(OpenAiAgent::Responses(
+            builder::build_agent_inner(m, build, configure).await,
+        )),
+        AnyModel::OpenAI(OpenAiModel::Completions(m)) => AnyAgent::OpenAI(
+            OpenAiAgent::Completions(builder::build_agent_inner(m, build, configure).await),
+        ),
+        AnyModel::Anthropic(m) => {
+            AnyAgent::Anthropic(builder::build_agent_inner(m, build, configure).await)
+        }
+        AnyModel::Gemini(m) => {
+            AnyAgent::Gemini(builder::build_agent_inner(m, build, configure).await)
+        }
+        AnyModel::Ollama(m) => {
+            AnyAgent::Ollama(builder::build_agent_inner(m, build, configure).await)
+        }
     }
 }
 

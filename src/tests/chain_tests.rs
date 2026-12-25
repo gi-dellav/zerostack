@@ -87,16 +87,16 @@ fn test_parse_decision_but_empty_is_not_chain() {
 #[test]
 fn test_chain_config_defaults() {
     let cfg = ChainConfig::default();
-    assert!(cfg.brainstorm_to_plan);
-    assert!(cfg.plan_to_code);
+    assert!(!cfg.brainstorm_to_plan);
+    assert!(!cfg.plan_to_code);
     assert!(!cfg.code_to_review);
 }
 
 #[test]
 fn test_is_enabled_default_config() {
     let cfg = ChainConfig::default();
-    assert!(ChainPhase::Brainstorm.is_enabled(&cfg));
-    assert!(ChainPhase::Plan.is_enabled(&cfg));
+    assert!(!ChainPhase::Brainstorm.is_enabled(&cfg));
+    assert!(!ChainPhase::Plan.is_enabled(&cfg));
     assert!(!ChainPhase::Code.is_enabled(&cfg));
 }
 
@@ -138,17 +138,18 @@ fn test_is_enabled_only_review() {
 
 #[test]
 fn test_full_progression_default_config() {
-    // brainstorm → plan → code, code→review off by default
+    // Every transition is off by default: the phases still map to their
+    // successors, but none of them prompts until the user opts in.
     let cfg = ChainConfig::default();
 
     let phase = ChainPhase::from_prompt_name("brainstorm").unwrap();
     assert_eq!(phase, ChainPhase::Brainstorm);
-    assert!(phase.is_enabled(&cfg));
+    assert!(!phase.is_enabled(&cfg));
     assert_eq!(phase.next_prompt_name(), "plan");
 
     let phase = ChainPhase::from_prompt_name("plan").unwrap();
     assert_eq!(phase, ChainPhase::Plan);
-    assert!(phase.is_enabled(&cfg));
+    assert!(!phase.is_enabled(&cfg));
     assert_eq!(phase.next_prompt_name(), "code");
 
     let phase = ChainPhase::from_prompt_name("code").unwrap();

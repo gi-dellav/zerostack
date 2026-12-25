@@ -19,6 +19,13 @@ pub struct Cli {
     #[arg(long = "load-prompt", help = "Load a named prompt (same as /prompt)")]
     pub load_prompt: Option<String>,
 
+    #[arg(
+        long = "no-system-prompt",
+        conflicts_with = "load_prompt",
+        help = "Skip loading the system prompt (code.md, ask.md, ...) into the context"
+    )]
+    pub no_system_prompt: bool,
+
     #[cfg(feature = "mcp")]
     #[arg(
         long = "custom-mcp",
@@ -53,6 +60,27 @@ pub struct Cli {
 
     #[arg(long = "tutor", help = "Show getting started guide")]
     pub tutor: bool,
+
+    #[arg(
+        long = "login",
+        value_name = "PROVIDER",
+        help = "Sign in with ChatGPT (provider: chatgpt) and exit"
+    )]
+    pub login: Option<String>,
+
+    #[arg(
+        long = "device-code",
+        requires = "login",
+        help = "With --login: sign in with a code on any device instead of a local browser"
+    )]
+    pub device_code: bool,
+
+    #[arg(
+        long = "logout",
+        value_name = "PROVIDER",
+        help = "Revoke and delete the stored sign-in (provider: chatgpt) and exit"
+    )]
+    pub logout: Option<String>,
 
     #[arg(short = 'c', long = "continue", help = "Continue most recent session")]
     pub continue_session: bool,
@@ -205,7 +233,7 @@ pub struct Cli {
 
     #[arg(
         long = "edit-system",
-        help = "Edit system (similarity or hashedit). Default: similarity"
+        help = "Edit system (similarity, hashedit or patch). Default: similarity"
     )]
     pub edit_system: Option<String>,
 

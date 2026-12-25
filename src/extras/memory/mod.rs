@@ -21,14 +21,12 @@ pub const MAX_INJECT_BYTES: usize = 32 * 1024;
 /// model still gets something saved and can split oversized content across calls.
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
 
-/// Write a file atomically: write to a temporary file first, then rename.
-/// On POSIX (and Windows same-volume), rename is atomic — readers see either
-/// the old content or the new, never a partial/corrupt write.
+/// Write a file atomically via [`crate::fs::atomic_write_sync`]: a uniquely
+/// named temp file in the same directory, fsynced, then renamed. Readers see
+/// either the old content or the new, never a partial write, and concurrent
+/// writers never share a temp file.
 fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::fs::atomic_write_sync(path, content, None)
 }
 
 /// Take a single-version backup of `path` before a content-destroying mutation,
@@ -351,6 +349,9 @@ impl Mem {
         let mut dedup_note = String::new();
         let mut nothing_written: Option<usize> = None;
         let mut backup_note = String::new();
+        // Serialize the read-modify-write (dedup + append, backup + overwrite)
+        // with other processes writing the same memory file.
+        let _lock = crate::fs::lock_exclusive(&path)?;
         match mode {
             WriteMode::Overwrite => {
                 // Overwriting a curated file replaces its whole content; back it
@@ -492,6 +493,7 @@ impl Mem {
         };
         match old_str {
             Some(old) => {
+                let _lock = crate::fs::lock_exclusive(&path)?;
                 let current = fs::read_to_string(&path)?;
                 let count = current.match_indices(old).count();
                 if count != 1 {

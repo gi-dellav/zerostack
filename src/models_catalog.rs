@@ -54,5 +54,9 @@ static CATALOG: LazyLock<HashMap<String, Vec<ModelEntry>>> = LazyLock::new(|| {
 /// Baked model entries for a provider, or `None` when the provider is not in the
 /// catalog (custom gateways, ollama — those resolve live).
 pub fn catalog_entries(provider: &str) -> Option<&'static [ModelEntry]> {
+    if provider == crate::chatgpt::PROVIDER_NAME {
+        // Subscription provider: a filtered, zero-priced view of the OpenAI list.
+        return Some(crate::chatgpt::catalog_models());
+    }
     CATALOG.get(provider).map(|v| v.as_slice())
 }

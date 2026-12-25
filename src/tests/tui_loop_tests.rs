@@ -59,6 +59,14 @@ fn isolate_data_dirs() {
 /// model response per agent run (plain text chunks per turn). Returns the app
 /// and the model (for inspecting the requests the loop sent).
 async fn headless_app(turns: Vec<Vec<&str>>) -> (App<'static>, FakeModel) {
+    let model = fake_model::text_turns(turns);
+    let agent = AnyAgent::Mock(rig::agent::AgentBuilder::new(model.clone()).build());
+    (headless_app_with_agent(agent).await, model)
+}
+
+/// Build a headless `App` around an arbitrary (mock) agent, e.g. one with
+/// tools and scripted per-call usage.
+async fn headless_app_with_agent(agent: AnyAgent) -> App<'static> {
     isolate_data_dirs();
     let cli: &'static Cli = Box::leak(Box::new(Cli {
         api_key: Some("test-key".to_string()),
@@ -89,9 +97,7 @@ async fn headless_app(turns: Vec<Vec<&str>>) -> (App<'static>, FakeModel) {
         Sandbox::new(false, "bwrap"),
         None,
     );
-    let model = fake_model::text_turns(turns);
-    let agent = AnyAgent::Mock(rig::agent::AgentBuilder::new(model.clone()).build());
-    let app = App::new_headless(
+    App::new_headless(
         ui,
         Some(agent),
         None,
@@ -99,8 +105,7 @@ async fn headless_app(turns: Vec<Vec<&str>>) -> (App<'static>, FakeModel) {
         Box::new(FakeBackend::new(80, 24)),
     )
     .await
-    .expect("build headless app");
-    (app, model)
+    .expect("build headless app")
 }
 
 fn char_key(c: char) -> UserEvent {
@@ -593,5 +598,154 @@ async fn scroll_and_resize_events() {
     app.inject(UserEvent::Resize).await;
     step_until(&mut app, |a| !a.is_scrolling()).await;
 
+    app.teardown().await;
+}
+
+fn ctrl_key(c: char) -> UserEvent {
+    UserEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+/// Like `step_until`, but every pumped step must keep the loop running.
+async fn step_until_continuing(
+    app: &mut App<'static>,
+    mut done: impl FnMut(&App<'static>) -> bool,
+) {
+    for _ in 0..100 {
+        if done(app) {
+            return;
+        }
+        if let Ok(result) =
+            tokio::time::timeout(std::time::Duration::from_millis(250), app.step()).await
+        {
+            let flow = result.expect("step failed");
+            assert!(
+                matches!(flow, std::ops::ControlFlow::Continue(())),
+                "the loop must not quit here"
+            );
+        }
+    }
+    assert!(done(app), "condition not met");
+}
+
+/// A turn of two provider calls (tool call, then the answer): each call is
+/// counted exactly once (rig's `Done` usage is the run's aggregate of the very
+/// same calls), cache totals accumulate per call, and the context meter is
+/// calibrated on the LAST call's prompt, not on the sum of both prompts.
+#[tokio::test]
+async fn multi_call_turn_counts_each_call_once_and_calibrates_on_last_call() {
+    let _guard = acquire();
+    let agent = AnyAgent::Mock(
+        rig::agent::AgentBuilder::new(crate::tests::runner_usage_tests::two_call_model())
+            .tool(crate::tests::runner_usage_tests::CountTool(
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ))
+            .default_max_turns(4)
+            .build(),
+    );
+    let mut app = headless_app_with_agent(agent).await;
+
+    type_and_submit(&app, "go").await;
+    step_until(&mut app, |a| a.is_running()).await;
+    step_until(&mut app, |a| !a.is_running()).await;
+
+    let s = app.session();
+    assert_eq!(s.messages.last().unwrap().content.as_str(), "done");
+    // Calls: (in 1000, out 10, cached 200, creation 50), (1500, 20, 300, 0).
+    assert_eq!(s.total_input_tokens, 2_500);
+    assert_eq!(s.total_output_tokens, 30);
+    assert_eq!(s.total_cached_input_tokens, 500);
+    assert_eq!(s.total_cache_creation_input_tokens, 50);
+
+    let cfg = Config::default();
+    let native = cfg.is_anthropic_native(&s.provider, &s.model);
+    let cost = |i, o, c, w| {
+        crate::pricing::estimate_cost(
+            crate::pricing::billable_input_tokens(native, i, c, w),
+            o,
+            s.input_token_cost,
+            s.output_token_cost,
+        )
+    };
+    let expected_cost = cost(1_000, 10, 200, 50) + cost(1_500, 20, 300, 0);
+    assert!(
+        (s.total_cost - expected_cost).abs() < 1e-12,
+        "cost {} != per-call sum {expected_cost}",
+        s.total_cost
+    );
+
+    // Calibrated on the last call only: its prompt + its output.
+    let last_prompt = Session::real_input_tokens(native, 1_500, 300, 0);
+    assert_eq!(s.calibrated_tokens, last_prompt + 20);
+    let summed_prompts = Session::real_input_tokens(native, 2_500, 500, 50);
+    assert!(s.calibrated_tokens < summed_prompts);
+
+    app.teardown().await;
+}
+
+/// A block pushed mid-stream (here the `queued:` notice) must neither swallow
+/// the reply's remaining tokens nor be deleted when the reply finishes.
+#[tokio::test]
+async fn streamed_reply_survives_block_pushed_mid_stream() {
+    let _guard = acquire();
+    let chunks: Vec<String> = (0..15).map(|i| format!("w{i:02} ")).collect();
+    let first_turn: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    let (mut app, _model) = headless_app(vec![first_turn, vec!["answer two"]]).await;
+
+    type_and_submit(&app, "first").await;
+    step_until(&mut app, |a| a.feed_text().contains("w00")).await;
+    // Mid-stream: a queued prompt pushes its own feed block.
+    type_and_submit(&app, "second").await;
+    step_until(&mut app, |a| {
+        !a.is_running() && a.session().messages.len() == 4
+    })
+    .await;
+
+    let full_reply = chunks.concat();
+    let full_reply = full_reply.trim_end();
+    assert_eq!(app.session().messages[1].content.trim_end(), full_reply);
+    let feed = app.feed_text();
+    assert!(
+        feed.contains(full_reply),
+        "the whole streamed reply must stay visible: {feed}"
+    );
+    assert!(
+        feed.contains("queued: second"),
+        "the interleaved block must survive: {feed}"
+    );
+    assert!(feed.contains("answer two"), "feed: {feed}");
+
+    app.teardown().await;
+}
+
+/// Ctrl-C with a draft clears it instead of quitting; Ctrl-D with text is the
+/// editor's delete-forward; on an empty input Ctrl-D still quits.
+#[tokio::test]
+async fn ctrl_c_and_ctrl_d_edit_nonempty_input_instead_of_quitting() {
+    let _guard = acquire();
+    let (mut app, _model) = headless_app(vec![]).await;
+
+    for c in "draft".chars() {
+        app.inject(char_key(c)).await;
+    }
+    app.inject(ctrl_key('c')).await;
+    step_until_continuing(&mut app, |a| a.input_buffer().is_empty()).await;
+
+    for c in "abc".chars() {
+        app.inject(char_key(c)).await;
+    }
+    // Cursor back to the start (Ctrl-B: one char left; `Home` scrolls the chat).
+    for _ in 0..3 {
+        app.inject(ctrl_key('b')).await;
+    }
+    app.inject(ctrl_key('d')).await;
+    step_until_continuing(&mut app, |a| a.input_buffer() == "bc").await;
+
+    // Clear the remaining draft, then Ctrl-D on the empty input quits.
+    app.inject(ctrl_key('c')).await;
+    step_until_continuing(&mut app, |a| a.input_buffer().is_empty()).await;
+    app.inject(ctrl_key('d')).await;
+    app.run()
+        .await
+        .expect("run should exit on Ctrl-D with empty input");
     app.teardown().await;
 }

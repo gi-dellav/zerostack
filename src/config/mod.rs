@@ -58,6 +58,10 @@ pub struct Config {
     pub max_read_lines: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bash_output_lines: Option<u64>,
+    /// Default bash timeout in seconds when the model passes none; `0`
+    /// disables it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_grep_results: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,6 +149,9 @@ pub struct Config {
     pub show_tool_details: Option<ShowToolDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_reasoning: Option<bool>,
+    /// Startup reasoning level sent to the provider. Absent sends nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<types::ReasoningLevel>,
     /// Configurable status-bar (up to 3 lines). When absent, a built-in
     /// default layout is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,11 +202,17 @@ pub struct Config {
     #[cfg(feature = "acp")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_port: Option<u16>,
+    /// Token a TCP ACP client must send as its first line. Required to bind
+    /// a non-loopback `acp_host`; `ZEROSTACK_ACP_TOKEN` overrides it.
+    #[cfg(feature = "acp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_system: Option<types::EditSystem>,
     #[cfg(feature = "subagents")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_max_turns: Option<usize>,
+    /// Block repeated reads of the same unchanged file section. Default: false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_repeated_reads: Option<bool>,
     /// Show the session cost in the status bar even when it is $0.0000 (e.g. when
@@ -414,6 +427,13 @@ impl Config {
         self.max_bash_output_lines
     }
 
+    /// Timeout in seconds for bash calls that do not pass one. `0` means no
+    /// timeout.
+    pub fn resolve_bash_timeout_secs(&self) -> u64 {
+        self.bash_timeout_secs
+            .unwrap_or(crate::agent::tools::bash::DEFAULT_BASH_TIMEOUT_SECS)
+    }
+
     /// LSP configuration, `Some` only when an `[lsp]` table exists with
     /// `enabled = true`.
     #[cfg(feature = "lsp")]
@@ -468,6 +488,10 @@ impl Config {
         self.show_reasoning.unwrap_or(false)
     }
 
+    pub fn resolve_reasoning(&self) -> Option<types::ReasoningLevel> {
+        self.reasoning
+    }
+
     pub fn resolve_auto_update_prompts(&self) -> Option<bool> {
         self.auto_update_prompts
     }
@@ -478,6 +502,10 @@ impl Config {
 
     pub fn resolve_show_cost_always(&self) -> bool {
         self.show_cost_always.unwrap_or(false)
+    }
+
+    pub fn resolve_deny_repeated_reads(&self) -> bool {
+        self.deny_repeated_reads.unwrap_or(false)
     }
 
     /// Look up the quick-model name associated with a prompt in

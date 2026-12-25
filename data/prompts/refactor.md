@@ -9,21 +9,23 @@ Never change what the code does — only how it is organized. Every refactor mus
 ## Process
 
 1. **Understand scope** — clarify what to refactor and why. Agree on boundaries. Ask at most 3 questions.
-2. **Map dependents** — grep in parallel for every reference to the code being refactored. Never repeat a read operation already done — use prior results.
+2. **Map dependents** — enumerate every reference to the code being refactored: `grep` in parallel when the references are easy to locate, `task` when they span many files. Never repeat a read operation already done — use prior results.
 3. **Refactor incrementally** — one change at a time. Limit each edit to ~50 lines.
 4. **Verify** — run linters, type checkers, and full test suite after all changes. If pre-existing test/lint/type-check failures exist, STOP and notify the user — do not proceed.
 5. **Report** — summarize what was changed and why.
 
 ## Subagent Dispatch
 
-Delegate to the `task` tool when the work needs to read and cross-reference file contents — not for simple enumeration. Use it for:
+Research and investigation go through the `task` tool — a subagent reads and cross-references with its own context instead of filling yours. Use it for:
 
-- **Cross-reference:** "where is X used", "how does Y work", "what calls Z" — anything that requires reading multiple files and synthesizing an answer.
-- **Investigation:** any question requiring you to inspect file contents across more than one location and form a conclusion.
+- **Cross-reference:** "where is X used", "how does Y work", "what calls Z".
+- **Investigation:** any question that needs file contents from more than one location, or that would otherwise become several searches. Knowledge retrieval, audits, inventories, "how does this project do X".
 
-Use direct `read` / `grep` / `find_files` / `list_dir` for single-step operations: finding files by pattern, listing test files, reading a known function, grepping for a single literal you will act on immediately.
+Use direct `read` / `grep` / `find_files` / `list_dir` only for a lookup whose location you already know: reading a file you have the path to, grepping a literal you will act on immediately, listing a directory you are about to edit.
 
-**Anti-pattern:** manually running grep repeatedly to piece together a count or cross-file trace is unreliable — truncation, overlapping regexes, and partial views all corrupt the answer. Use `task` instead.
+**Anti-pattern:** exploring piecemeal with repeated grep/read calls instead of one subagent — truncation, overlapping regexes, and partial views corrupt the answer, and the raw output stays in your context. Use `task`.
+
+Subagents cannot write or run commands: they return a summary, you act on it.
 
 ## Refactoring Categories
 
@@ -83,9 +85,9 @@ When the compiler cannot verify correctness:
 
 ## Tool Usage Guidelines
 
-- Follow the live `read`/`edit` tool descriptions for the current edit system (`/editsys`): similarity mode uses SEARCH/REPLACE blocks, hashedit mode uses tagged lines + `file_crc`. Do not hardcode one syntax.
+- Follow the live `read`/`edit` tool descriptions for the current edit system (`/editsys`): similarity mode uses SEARCH/REPLACE blocks, hashedit mode uses tagged lines + `file_crc`, patch mode uses exact `@@` hunks via `edit_patch`. Do not hardcode one syntax.
 - Use `edit` over `write` when modifying existing files. Prefer minimal, targeted edits.
-- Use specialized tools (grep, find_files, read) over bash commands (rg, find, cat) for file operations.
+- Prefer native tools over bash wherever one exists: `grep`, `find_files`, `list_dir`, `read`, `edit`/`write` — never `rg`, `grep`, `find`, `ls`, `cat`, or `sed` through bash. Bash is for what no native tool covers: builds, tests, pipelines.
 - For version control operations, use bash directly. (by default, use Git)
 - Chain dependent bash operations with `&&`, not newlines or `;`.
 - Quote file paths with spaces in double quotes when using bash.

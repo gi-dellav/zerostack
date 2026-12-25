@@ -196,6 +196,42 @@ impl Feed {
         }
     }
 
+    /// Append text to the still-running (streaming) block at `idx`. Unlike
+    /// [`append_to_last`](Self::append_to_last), blocks pushed after it (a
+    /// `queued:` notice, a `/btw` answer, …) don't steal the text. Returns
+    /// `false` — appending nothing — when `idx` is out of range or the block
+    /// there is not a running streaming block.
+    pub fn append_to(&mut self, idx: usize, text: impl AsRef<str>) -> bool {
+        match self.blocks.get_mut(idx) {
+            Some(block) if block.running => {
+                self.generation += 1;
+                block.text.push_str(text.as_ref());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Mark the block at `idx` as complete, like
+    /// [`finalize_last`](Self::finalize_last) but by index. Returns `false`
+    /// when `idx` is out of range.
+    pub fn finalize_block(&mut self, idx: usize) -> bool {
+        let Some(block) = self.blocks.get_mut(idx) else {
+            return false;
+        };
+        if block.running {
+            self.generation += 1;
+            block.running = false;
+            *block.md_cache.borrow_mut() = None;
+        }
+        true
+    }
+
+    /// Text of the block at `idx`, if any.
+    pub fn block_text(&self, idx: usize) -> Option<&str> {
+        self.blocks.get(idx).map(|b| b.text.as_str())
+    }
+
     /// Replace the last block, or push a new one if the feed is empty.
     pub fn replace_last(&mut self, style: BlockStyle, text: impl Into<String>) {
         self.generation += 1;

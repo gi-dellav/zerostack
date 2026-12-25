@@ -76,7 +76,7 @@ pub fn handle(_parts: &[&str], ctx: &mut SlashCtx<'_>) {
     }
     write_result(
         ctx.renderer,
-        "  /reasoning             toggle LLM reasoning ability",
+        "  /reasoning [level]     reasoning level off|minimal|low|medium|high|xhigh|max (bare: toggle)",
     );
     write_result(
         ctx.renderer,
@@ -155,7 +155,7 @@ pub fn handle(_parts: &[&str], ctx: &mut SlashCtx<'_>) {
     );
     write_result(
         ctx.renderer,
-        "  /editsys [mode]        edit system (similarity | hashedit)",
+        "  /editsys [mode]        edit system (similarity | hashedit | patch)",
     );
     #[cfg(feature = "advisor")]
     {
@@ -281,6 +281,14 @@ pub fn handle(_parts: &[&str], ctx: &mut SlashCtx<'_>) {
     );
     write_result(
         ctx.renderer,
+        "  @..                    file picker in the parent directory",
+    );
+    write_result(
+        ctx.renderer,
+        "  @~                     file picker in the home directory",
+    );
+    write_result(
+        ctx.renderer,
         "  mouse drag             select text (copies to clipboard on release)",
     );
     write_result(
@@ -293,7 +301,10 @@ pub fn handle(_parts: &[&str], ctx: &mut SlashCtx<'_>) {
         "  Alt+M                  quick-model switcher",
     );
     write_result(ctx.renderer, "  Alt+P                  prompt switcher");
-    write_result(ctx.renderer, "  Ctrl+C / Ctrl+D        interrupt/quit");
+    write_result(
+        ctx.renderer,
+        "  Ctrl+C / Ctrl+D        interrupt/quit (with text: clear input / delete char)",
+    );
     write_result(
         ctx.renderer,
         "  mouse scroll           scroll chat (requires mouse_capture)",

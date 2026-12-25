@@ -3,7 +3,7 @@ use regex::Regex;
 use rig::tool::Tool;
 
 use crate::agent::tools::{
-    AskSender, FindFilesArgs, PermCheck, ToolError, check_perm, is_skip_dir,
+    AskSender, FindFilesArgs, PermCheck, ToolError, check_perm, check_perm_path, is_skip_dir,
 };
 
 pub struct FindFilesTool {
@@ -30,7 +30,7 @@ impl Tool for FindFilesTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Recursively find files matching a regex pattern on the filename (e.g. `.*\\.rs$`, `config.*\\.toml`). Respects .gitignore. Skips node_modules and target.".to_string()
+        "Recursively find files matching a Rust regex pattern on the filename (e.g. `.*\\.rs$`, `(a|b).*\\.toml`). Respects .gitignore. Skips node_modules and target.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -63,12 +63,17 @@ impl Tool for FindFilesTool {
         let coaching =
             check_perm(&self.permission, &self.ask_tx, "find_files", &args.pattern).await?;
 
+        let search_path = crate::fs::expand_tilde(args.path.as_deref().unwrap_or("."));
+        // The search root is a read of that directory tree: apply the read
+        // tool's path rules (deny rules, outside-the-project Ask).
+        let path_coaching =
+            check_perm_path(&self.permission, &self.ask_tx, "read", &search_path).await?;
+        let coaching = coaching.or(path_coaching);
+
         let re = Regex::new(&args.pattern)
             .map_err(|e| ToolError::Msg(format!("Invalid regex: {}", e)))?;
 
-        let search_path = args.path.as_deref().unwrap_or(".");
-
-        let walker = WalkBuilder::new(search_path)
+        let walker = WalkBuilder::new(&search_path)
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)

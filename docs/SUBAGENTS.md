@@ -75,13 +75,18 @@ The main agent has a new tool called `task`. It accepts:
 
 ## Security & Permissions
 
-The subagent is built with **no permission system** (`permission: None` on all
-its tools). This is safe because it only has read tools:
+The subagent's tools share the **parent's permission checker**, so the same
+rules apply as for the main agent: deny rules, path rules (resolved through
+symlinks), the outside-the-project check and the current security mode.
 
-- **Read tools with `None` permission** will read any path without checks,
-  but they cannot write, edit, or execute commands.
-- The worst a subagent can do is read files, which is exactly what it is
-  designed for.
+- Subagents never prompt. They run unattended and possibly several in
+  parallel, so an `ask` verdict (for example reading a path outside the
+  project in `standard` mode) is treated as a deny; the tool returns a
+  "needs user approval" error the subagent can report back, and the main
+  agent can then do the read itself, prompting the user as usual.
+- `grep` and `find_files` check their search root as a `read` of that path.
+- Only read tools are available: a subagent cannot write, edit, or execute
+  commands.
 
 The main agent's `task` tool itself goes through the normal permission check
 (`check_perm("task", …)`), so users can allow/ask/deny it via their

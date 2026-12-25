@@ -1,5 +1,5 @@
 use crate::agent::tools;
-use crate::config::types::EditSystem;
+use crate::config::types::{EditSystem, ReasoningLevel};
 use crate::permission::SecurityMode;
 use crate::ui::slash::{SlashCtx, write_error, write_ok, write_result};
 
@@ -37,17 +37,18 @@ pub async fn handle(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()
     }
 }
 
-async fn handle_reasoning(_parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
-    *ctx.reasoning_enabled = !*ctx.reasoning_enabled;
-    *ctx.show_reasoning = *ctx.reasoning_enabled;
+async fn handle_reasoning(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
+    let level = match ReasoningLevel::from_arg(parts.get(1).copied(), *ctx.reasoning) {
+        Ok(level) => level,
+        Err(e) => {
+            write_error(ctx.renderer, e);
+            return Ok(());
+        }
+    };
+    *ctx.reasoning = Some(level);
+    *ctx.show_reasoning = ReasoningLevel::is_active(Some(level));
     ctx.rebuild_agent().await;
-    write_ok(
-        ctx.renderer,
-        format!(
-            "reasoning: {}",
-            if *ctx.reasoning_enabled { "on" } else { "off" }
-        ),
-    );
+    write_ok(ctx.renderer, format!("reasoning: {level}"));
     Ok(())
 }
 
@@ -307,20 +308,34 @@ async fn handle_editsys(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resul
             ctx.renderer,
             "  /editsys hashedit     tag-based (CRC-32 line hashes)",
         );
+        write_result(
+            ctx.renderer,
+            "  /editsys patch        exact context hunks via edit_patch",
+        );
         return Ok(());
     }
     match parts[1] {
         "similarity" => {
             tools::set_edit_system(EditSystem::Similarity);
+            ctx.rebuild_agent().await;
             write_ok(ctx.renderer, "edit system: similarity (SEARCH/REPLACE)");
         }
         "hashedit" => {
             tools::set_edit_system(EditSystem::Hashedit);
+            ctx.rebuild_agent().await;
             write_ok(ctx.renderer, "edit system: hashedit (tag-based)");
+        }
+        "patch" => {
+            tools::set_edit_system(EditSystem::Patch);
+            ctx.rebuild_agent().await;
+            write_ok(
+                ctx.renderer,
+                "edit system: patch (exact hunks via edit_patch)",
+            );
         }
         _ => write_error(
             ctx.renderer,
-            format!("unknown: '{}' (similarity|hashedit)", parts[1]),
+            format!("unknown: '{}' (similarity|hashedit|patch)", parts[1]),
         ),
     }
     Ok(())

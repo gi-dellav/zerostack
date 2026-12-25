@@ -387,7 +387,7 @@ footer p{margin-bottom:6px;font-size:.8rem;color:var(--faint)}
     <div class="kicker">Section 1</div>
     <h2 class="title"><span class="n">1.</span>Overview</h2>
     <ul class="feat-grid stagger">
-      <li><strong>Multi-provider</strong> &mdash; OpenRouter, OpenAI, Anthropic, Gemini, Ollama, plus custom providers</li>
+      <li><strong>Multi-provider</strong> &mdash; OpenRouter, OpenAI (API key or ChatGPT subscription login), Anthropic, Gemini, Ollama, plus custom providers</li>
       <li><strong>Standard tools</strong> &mdash; all tools exposed to coding agents (as described by opencode)</li>
       <li><strong>Permission system</strong> &mdash; 5 modes, per-tool patterns, session allowlists</li>
       <li><strong>Terminal UI</strong> &mdash; crossterm, markdown rendering, mouse support, scrollback</li>
@@ -432,9 +432,10 @@ footer p{margin-bottom:6px;font-size:.8rem;color:var(--faint)}
         <tr><td><code>review-security</code></td><td>Finds exploitable vulnerabilities</td></tr>
         <tr><td><code>simplify</code></td><td>Refines for clarity without behavior change</td></tr>
         <tr><td><code>write-prompt</code></td><td>Creates and optimizes agent prompts</td></tr>
+        <tr><td><code>tutor</code></td><td>Socratic tutor &mdash; diagnostic placement, skill map, mastery assessment</td></tr>
       </tbody>
     </table>
-    <p>Custom prompts can be created by placing markdown files in <code>$XDG_CONFIG_HOME/zerostack/prompts/</code>.</p>
+    <p>Custom prompts can be created by placing markdown files in <code>$XDG_DATA_HOME/zerostack/prompts/</code> (defaults to <code>~/.local/share/zerostack/prompts/</code>).</p>
   </section>
 
   <!-- 3 permissions -->

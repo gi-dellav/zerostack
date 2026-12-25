@@ -1,29 +1,171 @@
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 use super::dispatcher::HookDispatcher;
 use super::settings::{HookGroup, HookHandler, HooksConfig, parse_hooks_config};
 
-/// Deterministic hash of a project hook binding (project root + event +
-/// matcher + handler definition). Any change to the binding, or trusting the
-/// same binding from a different project root, changes the hash, so trust
-/// never crosses project boundaries. Hook subprocesses inherit zerostack's
-/// CWD, so without the root a binding trusted in one project would silently
-/// execute a same-named script in any other project.
+/// Version tag mixed into every trust hash. Bump it whenever the hashed
+/// fields change so stale entries can never collide with new ones.
+const TRUST_HASH_VERSION: &str = "zerostack-hook-trust-v2";
+
+/// Feeds one length-prefixed field into the hasher, so field boundaries are
+/// unambiguous (`("ab", "c")` and `("a", "bc")` hash differently).
+fn hash_field(hasher: &mut Sha256, tag: &str, bytes: &[u8]) {
+    hasher.update(tag.as_bytes());
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Every argv word of the handler that could name a script: the command
+/// (split with shell rules when it runs through `sh -c`) and each arg.
+fn handler_words(handler: &HookHandler) -> Vec<String> {
+    let mut words = Vec::new();
+    if let Some(cmd) = handler.command.as_deref() {
+        if handler.args.is_some() {
+            words.push(cmd.to_string());
+        } else {
+            match shell_words::split(cmd) {
+                Ok(split) => words.extend(split),
+                Err(_) => words.extend(cmd.split_whitespace().map(str::to_string)),
+            }
+        }
+    }
+    if let Some(args) = &handler.args {
+        words.extend(args.iter().cloned());
+    }
+    words
+}
+
+/// Files inside `project_root` referenced by the handler's argv (for example
+/// `./hooks/guard.sh`, `hooks/guard.py` or
+/// `$ZEROSTACK_PROJECT_DIR/hooks/guard.sh`), canonicalized, sorted and
+/// deduplicated. Their content is part of the trust hash, so editing a
+/// trusted script requires re-confirmation.
+pub(crate) fn referenced_project_files(project_root: &Path, handler: &HookHandler) -> Vec<PathBuf> {
+    let Ok(root) = project_root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = handler_words(handler)
+        .iter()
+        .filter_map(|word| {
+            let word = word
+                .strip_prefix("$ZEROSTACK_PROJECT_DIR/")
+                .or_else(|| word.strip_prefix("${ZEROSTACK_PROJECT_DIR}/"))
+                .unwrap_or(word);
+            // `--flag=path` style arguments.
+            let word = word.rsplit_once('=').map_or(word, |(_, v)| v);
+            if word.is_empty() {
+                return None;
+            }
+            let expanded = crate::fs::expand_tilde(word);
+            let candidate = root.join(expanded);
+            let canonical = candidate.canonicalize().ok()?;
+            (canonical.starts_with(&root) && canonical.is_file()).then_some(canonical)
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Human-readable description of a project hook binding for the trust
+/// prompt: event, matcher, the exact argv that will be executed and any
+/// condition, so the user sees everything the trust decision covers.
+pub(crate) fn describe_hook_binding(
+    event: &str,
+    matcher: Option<&str>,
+    handler: &HookHandler,
+) -> String {
+    let command = handler.command.as_deref().unwrap_or("<no command>");
+    let argv = match &handler.args {
+        Some(args) => {
+            let mut argv = vec![command.to_string()];
+            argv.extend(args.iter().cloned());
+            shell_words::join(argv)
+        }
+        None => {
+            let (shell, flag) = if cfg!(windows) {
+                ("powershell", "-Command")
+            } else {
+                ("sh", "-c")
+            };
+            shell_words::join([shell, flag, command])
+        }
+    };
+    let mut desc = format!(
+        "event {event}, matcher {:?}, runs: {argv}",
+        matcher.unwrap_or("*")
+    );
+    if let Some(cond) = &handler.condition {
+        desc.push_str(&format!(", if: {cond}"));
+    }
+    if handler.is_async {
+        desc.push_str(", async");
+    }
+    desc
+}
+
+/// Deterministic SHA-256 hash of a project hook binding: project root +
+/// event + matcher + every handler field (command, args, timeout, async,
+/// condition, once) + the content of every project file the argv references.
+/// Any change to the binding or to a referenced script, or trusting the same
+/// binding from a different project root, changes the hash, so trust never
+/// crosses project boundaries and an edited script is re-confirmed. Hook
+/// subprocesses inherit zerostack's CWD, so without the root a binding
+/// trusted in one project would silently execute a same-named script in any
+/// other project. SHA-256 (unlike `DefaultHasher`) is stable across Rust
+/// releases, so trust survives toolchain upgrades.
 pub(crate) fn hash_hook_binding(
     project_root: &Path,
     event: &str,
     matcher: Option<&str>,
     handler: &HookHandler,
 ) -> String {
-    let mut hasher = DefaultHasher::new();
-    project_root.to_string_lossy().hash(&mut hasher);
-    event.hash(&mut hasher);
-    matcher.unwrap_or("").hash(&mut hasher);
-    handler.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let mut h = Sha256::new();
+    hash_field(&mut h, "version", TRUST_HASH_VERSION.as_bytes());
+    hash_field(&mut h, "root", project_root.to_string_lossy().as_bytes());
+    hash_field(&mut h, "event", event.as_bytes());
+    match matcher {
+        Some(m) => hash_field(&mut h, "matcher", m.as_bytes()),
+        None => hash_field(&mut h, "no-matcher", b""),
+    }
+    hash_field(&mut h, "kind", handler.kind.as_bytes());
+    match handler.command.as_deref() {
+        Some(c) => hash_field(&mut h, "command", c.as_bytes()),
+        None => hash_field(&mut h, "no-command", b""),
+    }
+    match &handler.args {
+        Some(args) => {
+            hash_field(&mut h, "args", &(args.len() as u64).to_le_bytes());
+            for arg in args {
+                hash_field(&mut h, "arg", arg.as_bytes());
+            }
+        }
+        None => hash_field(&mut h, "no-args", b""),
+    }
+    match handler.timeout {
+        Some(t) => hash_field(&mut h, "timeout", &t.to_le_bytes()),
+        None => hash_field(&mut h, "no-timeout", b""),
+    }
+    hash_field(&mut h, "async", &[handler.is_async as u8]);
+    match handler.condition.as_deref() {
+        Some(c) => hash_field(&mut h, "if", c.as_bytes()),
+        None => hash_field(&mut h, "no-if", b""),
+    }
+    hash_field(&mut h, "once", &[handler.once as u8]);
+    for file in referenced_project_files(project_root, handler) {
+        hash_field(&mut h, "file", file.to_string_lossy().as_bytes());
+        match std::fs::read(&file) {
+            Ok(content) => hash_field(&mut h, "content", &content),
+            Err(_) => hash_field(&mut h, "unreadable", b""),
+        }
+    }
+    h.finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 fn default_trust_store_path() -> PathBuf {
@@ -171,7 +313,11 @@ fn filter_trusted_project_hooks(
                         "hooks: skipping unconfirmed project hook for event {event:?} \
                          (headless; run interactively once to confirm)"
                     );
-                } else if confirm(handler.command.as_deref().unwrap_or("<no command>")) {
+                } else if confirm(&describe_hook_binding(
+                    &event,
+                    group.matcher.as_deref(),
+                    &handler,
+                )) {
                     trusted_hashes.insert(hash);
                     kept_handlers.push(handler);
                 } else {
