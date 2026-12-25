@@ -1181,9 +1181,12 @@ async fn run_prompt(
             #[cfg(feature = "mcp")]
             mcp_manager: mcp_manager.as_deref(),
         },
-        |builder| match compaction.clone() {
-            Some(hook) => builder.add_hook(hook),
-            None => builder,
+        |builder| {
+            let builder = builder.add_hook(InvalidToolRecovery::new());
+            match compaction.clone() {
+                Some(hook) => builder.add_hook(hook),
+                None => builder,
+            }
         },
     )
     .await;
@@ -1468,10 +1471,11 @@ async fn run_prompt(
                     SessionUpdate::AgentMessageChunk(chunk),
                 );
                 let _ = cx.send_notification(notif);
-                // The turn produced no answer: roll its prompt back before
-                // answering, so the client's next prompt sees clean history.
+                // Keep the user's prompt and any partial streamed output in
+                // session history so a follow-up "continue" still knows what was asked.
                 abort.abort();
-                finish_turn(state, &session_id, turn_id, None).await;
+                let partial = errored_response(&final_response, &err);
+                finish_turn(state, &session_id, turn_id, Some(&partial)).await;
                 restore_usage_after_abort(state, &cx, &session_id, published_live_tokens).await;
                 let _ = responder.respond(PromptResponse::new(StopReason::Refusal));
                 return Ok(());
@@ -1568,6 +1572,14 @@ async fn restore_usage_after_abort(
     }
 }
 
+fn errored_response(partial: &str, err: &str) -> String {
+    let partial = partial.trim_end();
+    if partial.is_empty() {
+        format!("[My previous reply failed with an error ({err}) before I finished.]")
+    } else {
+        format!("{partial}\n\n[My previous reply failed with an error ({err}) before I finished.]")
+    }
+}
 /// End turn `turn_id` of `session_id`, if the session still exists.
 async fn finish_turn(
     state: &AcpState,
@@ -2765,5 +2777,132 @@ mod loop_watch_tests {
         }
         assert!(w.record("edit", "{}").is_none());
         assert!(w.record("bash", "{\"command\":\"pytest\"}").is_none());
+    }
+
+    #[test]
+    fn errored_response_preserves_partial_and_error() {
+        assert_eq!(
+            super::errored_response("", "timeout"),
+            "[My previous reply failed with an error (timeout) before I finished.]"
+        );
+        assert_eq!(
+            super::errored_response("step 1 done", "timeout"),
+            "step 1 done\n\n[My previous reply failed with an error (timeout) before I finished.]"
+        );
+    }
+
+    #[test]
+    fn invalid_tool_recovery_retries_up_to_cap_then_defers() {
+        let hook = super::InvalidToolRecovery::new();
+        assert_eq!(
+            super::InvalidToolRecovery::case_match("Bash", &["bash".into(), "edit".into()]),
+            Some("bash".to_string())
+        );
+        assert!(
+            hook.take_feedback("python", &["bash".into(), "edit".into()], false)
+                .unwrap()
+                .contains("bash, edit")
+        );
+        assert!(
+            hook.take_feedback("run_cmd", &["bash".into()], false)
+                .unwrap()
+                .contains("run_cmd")
+        );
+        assert!(
+            hook.take_feedback("edit", &["edit".into()], true)
+                .unwrap()
+                .contains("malformed JSON")
+        );
+        assert!(
+            hook.take_feedback("shell", &["bash".into()], false)
+                .is_some()
+        );
+        assert!(
+            hook.take_feedback("exec", &["bash".into()], false)
+                .is_some()
+        );
+        assert!(
+            hook.take_feedback("python", &["bash".into()], false)
+                .is_none()
+        );
+    }
+}
+
+/// Feeds unknown-tool or malformed-argument calls back to the model as a tool
+/// retry (bounded to 5 per turn, matching `max_invalid_tool_call_retries`)
+/// instead of aborting the turn immediately.
+#[derive(Clone)]
+struct InvalidToolRecovery {
+    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl InvalidToolRecovery {
+    fn new() -> Self {
+        Self {
+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(5)),
+        }
+    }
+
+    fn case_match(tool_name: &str, allowed_tools: &[String]) -> Option<String> {
+        allowed_tools
+            .iter()
+            .find(|a| a.eq_ignore_ascii_case(tool_name) && a.as_str() != tool_name)
+            .cloned()
+    }
+
+    fn take_feedback(
+        &self,
+        tool_name: &str,
+        allowed_tools: &[String],
+        malformed: bool,
+    ) -> Option<String> {
+        self.remaining
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .ok()?;
+        if malformed {
+            Some(format!(
+                "Tool `{tool_name}` received malformed JSON arguments. Retry with valid JSON matching its schema."
+            ))
+        } else {
+            let allowed = allowed_tools.join(", ");
+            Some(format!(
+                "Tool `{tool_name}` is not available. Only call one of these tools: {allowed}."
+            ))
+        }
+    }
+}
+
+impl rig::agent::AgentHook for InvalidToolRecovery {
+    async fn on_invalid_tool_call(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        event: &rig::agent::InvalidToolCallContext,
+    ) -> Option<rig::agent::InvalidToolCallAction> {
+        let malformed = !matches!(
+            event.reason,
+            rig::agent::InvalidToolCallReason::UnknownTool
+                | rig::agent::InvalidToolCallReason::DisallowedByToolChoice
+        );
+        if !malformed
+            && let Some(matched) = Self::case_match(&event.tool_name, &event.allowed_tools)
+        {
+            tracing::warn!(
+                "acp: repairing case-mismatched tool call `{}` -> `{}`",
+                event.tool_name,
+                matched
+            );
+            return Some(rig::agent::InvalidToolCallAction::repair(matched));
+        }
+        let msg = self.take_feedback(&event.tool_name, &event.allowed_tools, malformed)?;
+        tracing::warn!(
+            "acp: recovering invalid tool call `{}` ({:?})",
+            event.tool_name,
+            event.reason
+        );
+        Some(rig::agent::InvalidToolCallAction::retry(msg))
     }
 }
