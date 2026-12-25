@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::provider::AnyClient;
 use crate::session::{MessageRole, Session, SessionMessage};
 
-use super::{ACP_COMPACT_INSTRUCTIONS, message_plain_text};
+use super::{ACP_COMPACT_INSTRUCTIONS, ACP_RECAP_HEADER, message_plain_text};
 
 type UsageNotice = (u64, u64, &'static str);
 
@@ -22,6 +22,7 @@ struct Progress {
     cut: usize,
     summary: Option<String>,
     attempted_cut: usize,
+    compacted_this_turn: bool,
 }
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ pub(super) struct LiveCompaction {
     window: u64,
     trigger: u64,
     keep_recent: u64,
+    initial_summary: Option<String>,
     notices: mpsc::UnboundedSender<UsageNotice>,
     progress: Arc<Mutex<Progress>>,
 }
@@ -42,6 +44,7 @@ impl LiveCompaction {
         client: AnyClient,
         model: String,
         anthropic_native: bool,
+        initial_summary: Option<String>,
         notices: mpsc::UnboundedSender<UsageNotice>,
     ) -> Option<Self> {
         let window = cfg.context_window?;
@@ -55,7 +58,8 @@ impl LiveCompaction {
             anthropic_native,
             window,
             trigger: (window as f64 * threshold).round() as u64,
-            keep_recent: cfg.resolve_keep_recent_tokens(),
+            keep_recent: cfg.resolve_keep_recent_tokens().min(window / 3),
+            initial_summary,
             notices,
             progress: Arc::default(),
         })
@@ -63,6 +67,9 @@ impl LiveCompaction {
 
     pub(super) async fn completed_summary(&self) -> Option<(usize, String)> {
         let progress = self.progress.lock().await;
+        if !progress.compacted_this_turn {
+            return None;
+        }
         progress
             .summary
             .clone()
@@ -98,6 +105,16 @@ impl AgentHook for LiveCompaction {
         let mut progress = self.progress.lock().await;
         if event.turn == 1 {
             *progress = Progress::default();
+            if let Some(ref prev) = self.initial_summary
+                && event
+                    .history
+                    .first()
+                    .is_some_and(|m| message_plain_text(m).starts_with(ACP_RECAP_HEADER))
+            {
+                progress.cut = 1;
+                progress.attempted_cut = 1;
+                progress.summary = Some(prev.clone());
+            }
         }
         if progress.input_tokens >= self.trigger && event.history.len() > progress.cut {
             let mut kept = summarize_message(event.prompt).estimated_tokens;
@@ -151,6 +168,7 @@ impl AgentHook for LiveCompaction {
                             );
                             progress.cut = cut;
                             progress.summary = Some(summary);
+                            progress.compacted_this_turn = true;
                             self.notice(estimated, "estimated");
                         }
                         _ => self.notice(progress.input_tokens, "measured"),
@@ -159,21 +177,22 @@ impl AgentHook for LiveCompaction {
             }
         }
 
+        if !progress.compacted_this_turn {
+            return CompletionCallAction::Continue;
+        }
         let Some(summary) = &progress.summary else {
             return CompletionCallAction::Continue;
         };
         let Some(suffix) = event.history.get(progress.cut..) else {
             return CompletionCallAction::Continue;
         };
-        let recap = Arc::new(Message::assistant(format!(
-            "[Summary of the conversation and completed work so far]\n{summary}"
-        )));
+        let recap = Arc::new(Message::assistant(format!("{ACP_RECAP_HEADER}\n{summary}")));
         let history = std::iter::once(recap).chain(suffix.iter().cloned());
         CompletionCallAction::patch(RequestPatch::new().history(history))
     }
 }
 
-fn is_tool_result(message: &Message) -> bool {
+pub(super) fn is_tool_result(message: &Message) -> bool {
     matches!(message, Message::User { content } if content.iter().any(|c| matches!(c, UserContent::ToolResult(_))))
 }
 

@@ -120,7 +120,7 @@ impl SessionState {
             calibrated_msg_count: 0,
             last_compaction_tokens: 0,
             slow_prefills: 0,
-            turns_since_compaction: 0,
+            turns_since_compaction: EARLY_COOLDOWN_TURNS,
             compaction_summary: None,
             compacted_prefix: 0,
             #[cfg(feature = "mcp")]
@@ -205,9 +205,7 @@ impl SessionState {
         self.compacted_prefix += cut - usize::from(self.compaction_summary.is_some());
         self.messages.splice(
             ..cut,
-            [Message::assistant(format!(
-                "[Recap of my prior work in this conversation]\n{summary}"
-            ))],
+            [Message::assistant(format!("{ACP_RECAP_HEADER}\n{summary}"))],
         );
         self.compaction_summary = Some(summary);
         let tokens = acp_effective_tokens(0, 0, &self.messages);
@@ -1158,11 +1156,18 @@ async fn run_prompt(
     // ACP's default preamble is the concise one, so only an explicit non-off level switches it.
     let reasoning = state.cfg.resolve_reasoning();
     let (compaction_tx, mut compaction_rx) = tokio::sync::mpsc::unbounded_channel();
+    let prior_summary = {
+        let sessions = state.sessions.lock().await;
+        sessions
+            .get(&session_id)
+            .and_then(|s| s.compaction_summary.clone())
+    };
     let compaction = compaction::LiveCompaction::new(
         &state.cfg,
         client.clone(),
         model_str.to_string(),
         provider_str.as_str() == "anthropic",
+        prior_summary,
         compaction_tx,
     );
     let agent = crate::provider::build_configured_agent(
@@ -1605,7 +1610,9 @@ async fn finish_turn_with_metrics(
     }
 }
 
-const ACP_COMPACT_INSTRUCTIONS: &str = "Preserve all initial constraints, unique IDs/constants, user decisions, file paths read or modified, verified test or command outcomes (so completed side effects are never repeated), permission boundaries, and the newest instructions.";
+pub(super) const ACP_RECAP_HEADER: &str = "[Recap of prior work and active plan — trust these facts and file findings; do not re-read unchanged files already summarized here]";
+
+const ACP_COMPACT_INSTRUCTIONS: &str = "Produce a dense, concise bullet-point handoff (under ~500 words) preserving: (1) active goal and plan (exact plan IDs, numbered steps, and which steps are done vs remaining), (2) files already read or modified with key paths, symbols, constants, line numbers, and findings so already-inspected files are NOT re-read, (3) exact IDs, ports, commit hashes, numbers, and user decisions, (4) verified test/command outcomes so completed side effects are never repeated, and (5) permission boundaries and newest instructions. Carry forward all still-active plans, IDs, constants, and constraints from any previous summary without dropping them.";
 
 fn message_plain_text(msg: &Message) -> String {
     match msg {
@@ -1701,6 +1708,16 @@ fn select_acp_compaction_cut(messages: &[Message], keep_recent: u64) -> usize {
     {
         cut_idx -= 1;
     }
+    // If backward accumulation walked all the way to message 0 (e.g. an early turn had
+    // huge tool reads while recent turns are just under `keep_recent`), compact at least
+    // the oldest complete turn by finding the first real User boundary at index >= 2.
+    if cut_idx < 2
+        && let Some(next_user) = (2..messages.len()).find(|&i| {
+            matches!(messages[i], Message::User { .. }) && !compaction::is_tool_result(&messages[i])
+        })
+    {
+        cut_idx = next_user;
+    }
     cut_idx
 }
 
@@ -1735,8 +1752,15 @@ async fn maybe_compact_acp(
     cx: &ConnectionTo<Client>,
 ) {
     let context_window = state.cfg.context_window.unwrap_or(32_768);
-    let reserve = state.cfg.reserve_tokens.unwrap_or(6_144);
-    let keep_recent = state.cfg.resolve_keep_recent_tokens();
+    let reserve = state
+        .cfg
+        .reserve_tokens
+        .unwrap_or(6_144)
+        .min(context_window / 4);
+    let keep_recent = state
+        .cfg
+        .resolve_keep_recent_tokens()
+        .min(context_window / 3);
     let trigger = context_window.saturating_sub(reserve);
 
     let (to_summarize, prev_summary, cut_idx, effective, overhead) = {
@@ -1779,7 +1803,11 @@ async fn maybe_compact_acp(
                 return;
             }
         }
-        let session_msgs: Vec<crate::session::SessionMessage> = sess.messages[..cut_idx]
+        let start_idx = usize::from(sess.compaction_summary.is_some());
+        if cut_idx <= start_idx {
+            return;
+        }
+        let session_msgs: Vec<crate::session::SessionMessage> = sess.messages[start_idx..cut_idx]
             .iter()
             .map(|m| {
                 let role = match m {
