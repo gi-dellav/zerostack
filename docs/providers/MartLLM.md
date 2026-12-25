@@ -4,7 +4,7 @@ description: "Use MartLLM models with zerostack through an OpenAI-compatible cus
 
 # MartLLM
 
-[MartLLM](https://martllm.com) is an OpenAI-compatible LLM gateway. One prepaid
+[MartLLM](https://martllm.com) is a paid OpenAI-compatible LLM gateway. One prepaid
 API key gives access to chat models from several labs (DeepSeek, Anthropic,
 OpenAI, Google, Qwen and others). Use zerostack's custom provider configuration
 to connect to its Chat Completions endpoint.
@@ -77,4 +77,4 @@ model = "anthropic/claude-sonnet-4.6"
 
 Select it with `zerostack --quick-model uberllm-sonnet`.
 
-Docs: https://martllm.com/docs
+Docs: https://martllm.com/docs/quickstart
