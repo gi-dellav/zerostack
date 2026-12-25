@@ -423,4 +423,48 @@ mod tests {
             crate::session::PromptSource::BuiltIn
         );
     }
+
+    #[test]
+    fn test_system_prompt_override_from_extra_dir() {
+        let _td = TestDir::new();
+        let extra = PathBuf::from("extra-system");
+        write_prompt(&extra, "system", "Custom base prompt");
+
+        let context = crate::context::load_with_prompts_dirs(true, std::slice::from_ref(&extra));
+        assert_eq!(context.system_prompt.as_deref(), Some("Custom base prompt"));
+        assert!(!context.prompts.contains_key("system"));
+
+        let preamble = crate::agent::builder::build_preamble(&context, false);
+        assert!(preamble.contains("Custom base prompt"));
+        assert!(!preamble.contains(crate::agent::prompt::SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn test_system_prompt_override_precedence_last_extra_wins() {
+        let _td = TestDir::new();
+        write_prompt(&zerostack_dir(), "system", "From .zerostack");
+        let first = PathBuf::from("extra-system-a");
+        let second = PathBuf::from("extra-system-b");
+        write_prompt(&first, "system", "From extra A");
+        write_prompt(&second, "system", "From extra B");
+
+        let context = crate::context::load_with_prompts_dirs(true, &[first, second]);
+        assert_eq!(context.system_prompt.as_deref(), Some("From extra B"));
+    }
+
+    #[test]
+    fn test_system_prompt_falls_back_when_absent_or_blank() {
+        let _td = TestDir::new();
+        let context = crate::context::load_with_prompts_dirs(true, &[]);
+        assert!(context.system_prompt.is_none());
+        let preamble = crate::agent::builder::build_preamble(&context, false);
+        assert!(preamble.contains(crate::agent::prompt::SYSTEM_PROMPT));
+
+        let extra = PathBuf::from("extra-system-blank");
+        write_prompt(&extra, "system", "   \n");
+        let context = crate::context::load_with_prompts_dirs(true, std::slice::from_ref(&extra));
+        assert_eq!(context.system_prompt.as_deref(), Some("   \n"));
+        let preamble = crate::agent::builder::build_preamble(&context, false);
+        assert!(preamble.contains(crate::agent::prompt::SYSTEM_PROMPT));
+    }
 }

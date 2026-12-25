@@ -57,6 +57,12 @@ skipped with a warning. `ZS_PROMPTS_DIR` (`:`-separated, e.g.
 `ZS_PROMPTS_DIR=./shared:./team`) appends after the `--prompts-dir` flags,
 so the env's last entry wins overall.
 
+The reserved prompt name `system` is special: a non-blank `system.md` replaces
+the compiled-in base system prompt (the preamble added before `AGENTS.md`,
+`ARCHITECTURE.md`, and the active mode prompt). It follows the same precedence
+chain as other prompts and is removed from the selectable mode-prompt list. If
+it is absent or blank, the built-in base system prompt is used.
+
 **Themes** (priority low to high):
 1. Embedded at compile time
 2. `$XDG_DATA_HOME/zerostack/themes/` (global, user-level; `~/.local/share/zerostack/themes/` by default)

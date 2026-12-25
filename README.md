@@ -261,7 +261,9 @@ Built-in prompts:
 
 You can also create custom prompts by placing markdown files in
 `$XDG_DATA_HOME/zerostack/prompts/` (defaults to
-`~/.local/share/zerostack/prompts/`) and referencing them by name.
+`~/.local/share/zerostack/prompts/`) and referencing them by name. The reserved
+`system.md` file follows the same override precedence and replaces the built-in
+base system prompt when non-blank.
 
 Additionally, the agent automatically loads `AGENTS.md` or `CLAUDE.md` from the
 project root or any ancestor directory, injecting their contents into the
