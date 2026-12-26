@@ -79,7 +79,13 @@ async fn start_stream(
     retry::retry_stream_chat(retry_config, || {
         let p = prompt.to_message();
         let h = history.clone();
-        async move { agent.prompt(p).history(h).stream() }
+        async move {
+            agent
+                .prompt(p)
+                .history(h)
+                .max_invalid_tool_call_retries(5)
+                .stream()
+        }
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -289,7 +295,7 @@ pub fn spawn_agent(
         let mut conversation: Vec<Message> = history;
         let mut current_prompt = prompt.clone();
         let mut empty_response_count: u32 = 0;
-        const MAX_EMPTY_RESPONSES: u32 = 3;
+        const MAX_EMPTY_RESPONSES: u32 = 5;
         #[cfg(feature = "hooks")]
         let mut stop_hook_active = false;
         #[cfg(feature = "hooks")]
@@ -325,6 +331,7 @@ pub fn spawn_agent(
             // any of their results, so pairing by "most recent call" records
             // the wrong name against a result.
             let mut pending_tool_names: HashMap<String, String> = HashMap::new();
+            let mut made_tool_progress = false;
             let mut response: Option<rig::agent::PromptResponse> = None;
 
             while let Some(item) = stream.next().await {
@@ -343,6 +350,7 @@ pub fn spawn_agent(
                         _ => {}
                     },
                     Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
+                        made_tool_progress = true;
                         let call_id = tool_call.id.to_string();
                         let tool_name = tool_call.function.name.to_string();
                         let args = serde_json::Value::Object(tool_call.function.arguments);
@@ -475,6 +483,9 @@ pub fn spawn_agent(
                 return;
             }
 
+            if made_tool_progress {
+                empty_response_count = 0;
+            }
             empty_response_count += 1;
             if empty_response_count >= MAX_EMPTY_RESPONSES {
                 tracing::warn!(
@@ -487,7 +498,11 @@ pub fn spawn_agent(
                     .await;
                 return;
             }
-            current_prompt = prompt.clone();
+            // Do not echo the original user prompt verbatim: repeating it after
+            // a thought-only reply makes local models loop on empty output.
+            current_prompt = UserPrompt::text(
+                "Your previous reply had no visible answer or tool call. Either call a tool to continue or write your answer directly.",
+            );
         }
     });
 
