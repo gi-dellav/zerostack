@@ -495,10 +495,127 @@ impl Sandbox {
         ))
     }
 
+    /// macOS sandbox for tool subprocesses. Paths passed as profile parameters
+    /// are literal, including workspace paths containing quotes or spaces.
+    ///
+    /// Besides the project folder (read, write, run) the shell may only read and
+    /// run installed toolchains: system tools, the active Xcode or Command Line
+    /// Tools, and Homebrew. The Xcode shims in `/usr/bin` (python3, git, cc ...)
+    /// need that whole developer root. Everything else outside the project,
+    /// the network and credentials stay denied.
+    #[cfg(target_os = "macos")]
+    fn macos_command(&self, command: &str) -> std::io::Result<Command> {
+        const PROFILE: &str = r#"
+(version 1)
+(deny default)
+(allow process-fork)
+(allow process-exec (subpath "/bin") (subpath "/usr/bin") (subpath (param "PROJECT"))
+    (subpath (param "DEVROOT")) (subpath "/opt/homebrew") (subpath "/usr/local"))
+(allow sysctl-read)
+; The macOS dynamic loader reads the root directory at process startup.
+(allow file-read-data (literal "/"))
+(allow file-read* (literal "/private/var/select/sh"))
+(allow file-read*
+    (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
+    (subpath "/bin") (subpath "/usr/bin") (literal "/dev/null") (literal "/dev/urandom")
+    (subpath (param "PROJECT")) (subpath (param "DEVROOT")) (subpath (param "TMPD"))
+    (subpath "/opt/homebrew") (subpath "/usr/local")
+    ; the Xcode shims check that the license was accepted
+    (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
+    ; TLS configuration of the system curl (the network itself stays denied)
+    (subpath "/private/etc/ssl"))
+; Names and types only (no listing, no contents): tools such as git look for
+; their repository in the parents of the project.
+(allow file-read-metadata (literal "/") (literal "/private") (literal "/Volumes")
+    (literal "/Users") (literal "/dev") (literal "/Applications")
+    (literal "/etc") (literal "/private/etc") (literal "/opt") (literal "/usr") (literal "/usr/local")
+    (literal "/var") (literal "/private/var") (literal "/private/var/empty")
+    (path-ancestors (param "PROJECT")) (path-ancestors (param "TMPD")))
+(allow file-write* (subpath (param "PROJECT")) (subpath (param "TMPD")) (literal "/dev/null"))
+"#;
+        let cwd = std::env::current_dir()?.canonicalize()?;
+        if cwd.parent().is_none()
+            || dirs::home_dir()
+                .and_then(|home| home.canonicalize().ok())
+                .is_some_and(|home| home.starts_with(&cwd))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Choose a project folder inside your home folder, rather than the entire home folder.",
+            ));
+        }
+        let developer = macos_developer_dir();
+        let devroot = developer
+            .as_deref()
+            .and_then(macos_developer_root)
+            .unwrap_or_else(|| std::path::PathBuf::from("/nonexistent-developer-root"));
+        // Project tools first (a virtualenv or node_modules inside the folder),
+        // then installed toolchains, then the system.
+        let mut path: Vec<String> = Vec::new();
+        for rel in [".venv/bin", "venv/bin", "node_modules/.bin"] {
+            let dir = cwd.join(rel);
+            if dir.is_dir() {
+                path.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        path.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+        let mut project = std::ffi::OsString::from("PROJECT=");
+        project.push(cwd.as_os_str());
+        let mut root = std::ffi::OsString::from("DEVROOT=");
+        root.push(devroot.as_os_str());
+        // Temporary files (and the Xcode shims' cache) go to a private per-user folder, not into
+        // the project, which would otherwise gain stray files such as `xcrun_db`.
+        let tmp = {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            use std::os::unix::fs::DirBuilderExt;
+            let mut workspace = DefaultHasher::new();
+            cwd.hash(&mut workspace);
+            let dir = crate::session::storage::data_dir()
+                .join("tool-tmp")
+                .join(format!("{:016x}", workspace.finish()));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+            dir.canonicalize()?
+        };
+        let mut tmpd = std::ffi::OsString::from("TMPD=");
+        tmpd.push(tmp.as_os_str());
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-D")
+            .arg(project)
+            .arg("-D")
+            .arg(root)
+            .arg("-D")
+            .arg(tmpd)
+            .arg("-p")
+            .arg(PROFILE)
+            .args(["/bin/bash", "--noprofile", "--norc", "-c", command])
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", path.join(":"))
+            .env("TMPDIR", &tmp)
+            .env("LC_ALL", "C")
+            // Tools (pip, git, ...) need *a* home to name their config and cache
+            // paths. The real one stays out of reach; this one is empty and read-only.
+            .env("HOME", "/var/empty");
+        // The shims cannot ask the system where Xcode is from inside the sandbox.
+        if let Some(dir) = developer.filter(|_| devroot.is_dir()) {
+            cmd.env("DEVELOPER_DIR", dir);
+        }
+        if cwd.join(".venv/bin/python").exists() {
+            cmd.env("VIRTUAL_ENV", cwd.join(".venv"));
+        }
+        configure_child_lifetime(&mut cmd);
+        Ok(cmd)
+    }
+
     /// Binary this sandbox probes for. Anything other than `zerobox` uses the
     /// bwrap backend.
     fn backend_binary(&self) -> &'static str {
-        if self.backend == "zerobox" {
+        if self.backend == "macos" {
+            "/usr/bin/sandbox-exec"
+        } else if self.backend == "zerobox" {
             "zerobox"
         } else {
             "bwrap"
@@ -509,7 +626,9 @@ impl Sandbox {
         if let Some(available) = self.backend_available {
             return available;
         }
-        if self.backend == "zerobox" {
+        if self.backend == "macos" {
+            cfg!(target_os = "macos") && std::path::Path::new(self.backend_binary()).is_file()
+        } else if self.backend == "zerobox" {
             zerobox_exists()
         } else {
             bwrap_exists()
@@ -562,6 +681,16 @@ impl Sandbox {
     }
 
     pub fn wrap_command(&self, command: &str) -> std::io::Result<Command> {
+        if self.backend == "macos" {
+            #[cfg(target_os = "macos")]
+            if self.enabled {
+                return self.macos_command(command);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "The required macOS shell sandbox is unavailable.",
+            ));
+        }
         if !self.enabled {
             return Ok(self.bare_command(command));
         }
@@ -771,8 +900,16 @@ impl Sandbox {
             kill_process_group(pid);
         }
         let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner()).finish();
-        let stderr = stderr.lock().unwrap_or_else(|e| e.into_inner()).finish();
+        #[allow(unused_mut)]
+        let mut stderr = stderr.lock().unwrap_or_else(|e| e.into_inner()).finish();
         guard.disarm();
+        #[cfg(target_os = "macos")]
+        if self.backend == "macos" && !status.success() {
+            let text = String::from_utf8_lossy(&stderr);
+            if text.contains("Operation not permitted") || text.contains("blocked by sandbox") {
+                stderr.extend_from_slice(MACOS_SANDBOX_HINT.as_bytes());
+            }
+        }
         Ok(Output {
             status,
             stdout,
@@ -800,6 +937,55 @@ impl Sandbox {
             .len()
     }
 }
+
+/// The active developer directory as the host sees it (`xcode-select -p`),
+/// resolved once, outside the sandbox. `DEVELOPER_DIR` wins when it is set.
+#[cfg(target_os = "macos")]
+fn macos_developer_dir() -> Option<std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let from_env = std::env::var_os("DEVELOPER_DIR").map(std::path::PathBuf::from);
+        let path = from_env.or_else(|| {
+            let out = std::process::Command::new("/usr/bin/xcode-select")
+                .arg("-p")
+                .env_clear()
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+        })?;
+        let path = path.canonicalize().ok()?;
+        path.is_dir().then_some(path)
+    })
+    .clone()
+}
+
+/// The directory a developer dir needs read and run access to: the whole
+/// `Xcode.app` bundle for Xcode, the `CommandLineTools` folder for the Command
+/// Line Tools. Anything else (an arbitrary folder, `/`) is refused.
+#[cfg(target_os = "macos")]
+fn macos_developer_root(dev: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = |p: &std::path::Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+    if name(dev).as_deref() == Some("CommandLineTools") {
+        return Some(dev.to_path_buf());
+    }
+    // <something>.app/Contents/Developer
+    let contents = dev.parent()?;
+    let app = contents.parent()?;
+    (name(dev).as_deref() == Some("Developer")
+        && name(contents).as_deref() == Some("Contents")
+        && app.extension().and_then(|e| e.to_str()) == Some("app"))
+    .then(|| app.to_path_buf())
+}
+
+/// Shown to the model when a sandboxed command is refused something. Without
+/// it the raw "Operation not permitted" reads like a broken machine.
+#[cfg(target_os = "macos")]
+const MACOS_SANDBOX_HINT: &str = "\n[Shell sandbox] This command was refused access to something outside what the shell may use. \
+The shell can read and write only the project folder, and read and run system tools, the installed Xcode or Command Line Tools and Homebrew. \
+It has no network and cannot read other folders, the home folder or credentials. This is a deliberate limit, not a broken machine. \
+Do not ask the user to install developer tools. Use tools inside the project (for example .venv) or installed ones, or tell the user what you need and let them run it or grant it.\n";
 
 /// Symlink-resolved containment: whether `inner` is `outer` or lives under it.
 /// The mount policy turns on this question twice (which masks a read-write
