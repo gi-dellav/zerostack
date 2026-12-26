@@ -219,6 +219,12 @@ pub struct Config {
     /// the model has no per-token pricing configured). Default: false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_cost_always: Option<bool>,
+    /// Replay recorded tool calls and results as native tool messages in the
+    /// history sent to the model, instead of rendering them as `[ToolCall]: ...`
+    /// Assistant text. Default: true. Set false for a provider whose chat
+    /// template rejects tool roles in the history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_tool_history: Option<bool>,
     #[cfg(feature = "subagents")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_enabled: Option<bool>,
@@ -498,6 +504,10 @@ impl Config {
 
     pub fn resolve_auto_update_themes(&self) -> Option<bool> {
         self.auto_update_themes
+    }
+
+    pub fn resolve_native_tool_history(&self) -> bool {
+        self.native_tool_history.unwrap_or(true)
     }
 
     pub fn resolve_show_cost_always(&self) -> bool {

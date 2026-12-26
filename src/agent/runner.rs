@@ -198,7 +198,29 @@ pub fn convert_history(session: &Session) -> Vec<Message> {
         )));
     }
 
+    let native_tool_history = native_tool_history_enabled();
+    let mut tool_run = crate::agent::tool_history::ToolRun::default();
+
     for msg in &session.messages[first_kept..] {
+        // Tool transcript records are a run of their own: replayed as native
+        // tool messages when they can be, tagged text otherwise (see
+        // `agent::tool_history`). The run is flushed before any other message.
+        if matches!(
+            msg.role,
+            MessageRole::ToolCall | MessageRole::ToolResult | MessageRole::SubagentToolCall
+        ) {
+            if native_tool_history {
+                tool_run.push(msg);
+            } else {
+                messages.push(crate::agent::tool_history::tagged_tool_message(
+                    msg.role,
+                    &msg.content,
+                ));
+            }
+            continue;
+        }
+        messages.extend(tool_run.flush());
+
         match msg.role {
             MessageRole::User => {
                 // A user message that carried attachments keeps them: the
@@ -218,26 +240,62 @@ pub fn convert_history(session: &Session) -> Vec<Message> {
                 messages.push(Message::user(msg.content.to_string()));
             }
             MessageRole::Assistant => messages.push(Message::assistant(msg.content.to_string())),
-            // Convert non-user transcript records to Assistant for the
-            // same reason as the summary above: the templates that reject
-            // mid-stream System/tool roles tolerate Assistant, and code-symmetry with
-            // the summary push keeps the resumed-conversation shape
+            // Convert System transcript records to Assistant for the same
+            // reason as the summary above: the templates that reject
+            // mid-stream System roles tolerate Assistant, and code-symmetry
+            // with the summary push keeps the resumed-conversation shape
             // consistent.
             MessageRole::System => messages.push(Message::assistant(msg.content.to_string())),
-            MessageRole::ToolCall => {
-                messages.push(Message::assistant(format!("[ToolCall]: {}", msg.content)))
-            }
-            MessageRole::ToolResult => {
-                messages.push(Message::assistant(format!("[ToolResult]: {}", msg.content)))
-            }
-            MessageRole::SubagentToolCall => messages.push(Message::assistant(format!(
-                "[SubagentToolCall]: {}",
-                msg.content
-            ))),
+            // Handled above: a tool record never reaches this match.
+            MessageRole::ToolCall | MessageRole::ToolResult | MessageRole::SubagentToolCall => {}
         }
     }
+    messages.extend(tool_run.flush());
 
     messages
+}
+
+/// Whether `convert_history` replays recorded tool activity as native
+/// tool-call/result messages (default) instead of `[ToolCall]: …` Assistant
+/// text. Process-global: set once from config at startup
+/// (`native_tool_history`), read by the pure conversion.
+static NATIVE_TOOL_HISTORY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Set the `native_tool_history` mode. Called once at startup from config.
+pub fn set_native_tool_history(enabled: bool) {
+    NATIVE_TOOL_HISTORY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn native_tool_history_enabled() -> bool {
+    NATIVE_TOOL_HISTORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A final response that mimics the tagged transcript rendering
+/// (`[ToolCall]: …`) is a tool call the model wrote as text: the turn must be
+/// re-prompted, not shipped as the answer.
+const TEXT_TOOLCALL_TAGS: &[&str] = &["[ToolCall]:", "[ToolResult]:", "[SubagentToolCall]:"];
+
+/// How many consecutive text-format tool calls to re-prompt through before
+/// releasing the text to the user.
+pub(crate) const MAX_FAKE_TOOLCALL_RETRIES: u32 = 2;
+
+/// The corrective prompt sent after a text-format tool call.
+const TEXT_TOOLCALL_NUDGE: &str = "\
+Your previous response wrote a tool call as plain text in the `[ToolCall]:` \
+transcript format. Those bracketed lines in the history are a rendering of your \
+own past tool calls, not something you say. Do not write tool calls as text: \
+execute the intended action now through the actual tool-calling interface.";
+
+/// Whether `output` is a tool call the model wrote as plain text: any line
+/// that, with leading whitespace stripped, starts with one of the tags
+/// `convert_history` renders past tool activity with.
+pub(crate) fn is_text_form_toolcall(output: &str) -> bool {
+    output.lines().any(|line| {
+        TEXT_TOOLCALL_TAGS
+            .iter()
+            .any(|tag| line.trim_start().starts_with(tag))
+    })
 }
 
 /// Builds the forked context for a `/btw` side question: the committed
@@ -296,6 +354,9 @@ pub fn spawn_agent(
         let mut current_prompt = prompt.clone();
         let mut empty_response_count: u32 = 0;
         const MAX_EMPTY_RESPONSES: u32 = 5;
+        // Consecutive final responses that mimicked the tagged transcript
+        // rendering of a tool call, bounded like the Stop-hook cap.
+        let mut fake_toolcall_retries: u32 = 0;
         #[cfg(feature = "hooks")]
         let mut stop_hook_active = false;
         #[cfg(feature = "hooks")]
@@ -446,6 +507,25 @@ pub fn spawn_agent(
 
             if !res.messages.is_empty() {
                 conversation.extend(res.messages.iter().cloned());
+            }
+
+            // A tool call written as plain text in the `[ToolCall]: …`
+            // transcript format: the turn is stuck, not finished. Re-prompt
+            // over the committed conversation, then release the text to the
+            // user rather than looping.
+            if is_text_form_toolcall(&res.output()) {
+                fake_toolcall_retries += 1;
+                if fake_toolcall_retries > MAX_FAKE_TOOLCALL_RETRIES {
+                    tracing::warn!(
+                        "agent: {MAX_FAKE_TOOLCALL_RETRIES} consecutive text-format tool calls; releasing to user"
+                    );
+                } else {
+                    tracing::info!(
+                        "agent: final response mimics a tagged transcript tool call; re-prompting ({fake_toolcall_retries}/{MAX_FAKE_TOOLCALL_RETRIES})"
+                    );
+                    current_prompt = UserPrompt::text(TEXT_TOOLCALL_NUDGE);
+                    continue;
+                }
             }
 
             if !res.output().is_empty() {
@@ -623,7 +703,6 @@ pub async fn run_print_with_ceiling(
     // `FinalResponse` (which is what normally carries the totals).
     let mut calls_usage = Usage::default();
     let mut conversation = history;
-    #[cfg_attr(not(feature = "hooks"), allow(unused_mut))]
     let mut current_prompt = prompt.to_string();
     let mut full_response = String::new();
     let mut recorded_interactions: Vec<ToolInteraction> = Vec::new();
@@ -640,8 +719,10 @@ pub async fn run_print_with_ceiling(
     let mut pending_subagent_calls: Vec<SubagentCall> = Vec::new();
     let mut usage = Usage::default();
     let mut continue_turn = true;
-    #[cfg(feature = "hooks")]
+    // The instruction that starts the next run: a Stop hook's reason or the
+    // text-format-tool-call nudge.
     let mut next_instruction: Option<String> = None;
+    let mut fake_toolcall_retries: u32 = 0;
     #[cfg(feature = "hooks")]
     let mut stop_hook_active = false;
     #[cfg(feature = "hooks")]
@@ -758,6 +839,24 @@ pub async fn run_print_with_ceiling(
                     if !res.messages.is_empty() {
                         conversation.extend(res.messages.iter().cloned());
                     }
+                    // Same guard as `spawn_agent`: a tool call written as
+                    // plain text in the `[ToolCall]: …` transcript format is a
+                    // stuck turn. Re-prompt, then release.
+                    if is_text_form_toolcall(&res.output()) {
+                        fake_toolcall_retries += 1;
+                        if fake_toolcall_retries > MAX_FAKE_TOOLCALL_RETRIES {
+                            tracing::warn!(
+                                "agent: {MAX_FAKE_TOOLCALL_RETRIES} consecutive text-format tool calls; releasing to user"
+                            );
+                        } else {
+                            tracing::info!(
+                                "agent: final response mimics a tagged transcript tool call; re-prompting ({fake_toolcall_retries}/{MAX_FAKE_TOOLCALL_RETRIES})"
+                            );
+                            next_instruction = Some(TEXT_TOOLCALL_NUDGE.to_string());
+                            continue_turn = true;
+                            break;
+                        }
+                    }
                     #[cfg(feature = "hooks")]
                     if let crate::extras::hooks::StopGate::Continue { reason } =
                         crate::extras::hooks::dispatch_stop(
@@ -827,7 +926,6 @@ pub async fn run_print_with_ceiling(
             break;
         }
 
-        #[cfg(feature = "hooks")]
         if continue_turn {
             current_prompt = next_instruction
                 .take()

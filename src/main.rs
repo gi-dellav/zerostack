@@ -52,6 +52,8 @@ async fn run() -> anyhow::Result<()> {
 
     let (mut cfg, is_first_startup) = config::load();
 
+    crate::agent::runner::set_native_tool_history(cfg.resolve_native_tool_history());
+
     // CLI MCP flags override config; parse errors exit before anything runs.
     #[cfg(feature = "mcp")]
     if let Err(e) = cli.merge_cli_mcp(&mut cfg) {

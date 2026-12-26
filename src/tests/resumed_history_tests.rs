@@ -60,13 +60,14 @@ async fn resumed_session_history_reaches_model_initial_turn() {
 
 // 2.7: now that headless sessions can contain tool call/result messages
 // (this section's addition), `-p --continue` must replay them through the
-// same `convert_history` interactive resume already uses. `convert_history`
-// itself is untouched (design.md decision 7, "replay alignment is accepted,
-// not worked around"); this proves the existing `[ToolCall]:`/`[ToolResult]:`
-// tagging actually reaches the model at the `run_print` boundary once a
-// resumed session has tool messages to replay, not just in isolation.
+// same `convert_history` interactive resume already uses. Recorded
+// call/result pairs now replay as NATIVE tool messages (see
+// `agent::tool_history`): the `[ToolCall]: …` tagged text the model imitated
+// as a plain-text answer is no longer in the request. This proves the native
+// replay reaches the model at the `run_print` boundary once a resumed session
+// has tool messages, not just in isolation.
 #[tokio::test]
-async fn resumed_session_tool_messages_replay_as_tagged_history_entries() {
+async fn resumed_session_tool_messages_replay_as_native_history_entries() {
     let mut session = resumed_session();
     let call_id = session.add_tool_call("read", &serde_json::json!({ "path": "src/main.rs" }));
     session.add_tool_result(call_id, "read", "file contents");
@@ -92,23 +93,36 @@ async fn resumed_session_tool_messages_replay_as_tagged_history_entries() {
     .await
     .expect("run_print should succeed against the fake model");
 
+    // The fake model's transport projects history to text on capture, so the
+    // captured request is not byte-comparable with `convert_history`'s output;
+    // what it must carry is the same four turns, with no tagged tool text.
     let observed_history = history_at(&model, 0);
-    assert_eq!(
-        observed_history, expected_history,
-        "run_print must forward the resumed session's tool messages to the \
-         model as history, exactly as it does for plain user/assistant turns"
-    );
-
     let rendered = format!("{observed_history:?}");
     assert!(
-        rendered.contains("[ToolCall]:"),
-        "resumed history must carry a [ToolCall] entry for the replayed tool \
-         call, rendered: {rendered}"
+        !rendered.contains("[ToolCall]:"),
+        "resumed history must replay the tool call natively, not as the \
+         imitable [ToolCall]: text, rendered: {rendered}"
     );
     assert!(
-        rendered.contains("[ToolResult]:"),
-        "resumed history must carry a [ToolResult] entry for the replayed \
-         tool result, rendered: {rendered}"
+        rendered.contains("read"),
+        "the replayed tool call must still reach the model, rendered: {rendered}"
+    );
+
+    // What `convert_history` hands over is a native call/result pair.
+    let replayed_call = expected_history
+        .iter()
+        .filter_map(|m| match m {
+            rig::completion::Message::Assistant(turn) => turn.tool_calls().next(),
+            _ => None,
+        })
+        .next()
+        .expect("resumed history must carry a native tool call block");
+    assert_eq!(replayed_call.function.name.as_str(), "read");
+    assert!(
+        expected_history
+            .iter()
+            .any(|m| m.results().next().is_some()),
+        "resumed history must carry the matching native tool result"
     );
 }
 
