@@ -770,6 +770,9 @@ async fn run_summarizer(model: DynModel<Completion>, prompt: String) -> anyhow::
 
     let agent = rig::agent::AgentBuilder::new(model)
         .preamble(&preamble)
+        .max_tokens(1536)
+        .reasoning(crate::config::types::ReasoningLevel::Off.to_rig())
+        .on_unsupported(rig::completion::OnUnsupported::Ignore)
         .build();
 
     let agent_ref = &agent;
