@@ -1246,14 +1246,22 @@ zerostack supports three edit systems, selectable via `edit_system` config key,
 ### `similarity` (default)
 
 The classic aider-style SEARCH/REPLACE format. The LLM copies exact text from
-read output into `<<<<<<< SEARCH` blocks and provides replacements in
-`>>>>>>> REPLACE` blocks. Falls back to whitespace normalization and fuzzy
-matching when the exact text doesn't match. Each match must be unique: if the
-text (exact, normalised, or a near-identical fuzzy window) occurs more than
-once, the edit fails and asks for more context. Fuzzy matching is skipped for
-very large SEARCH-block/file combinations. Blocks must not overlap, non-UTF-8
-files are refused, and each line keeps its original LF/CRLF ending (see
-[HASHEDIT.md](HASHEDIT.md) §15.5).
+read output into `<<<<<<< SEARCH` blocks and provides replacements after a
+`=======` separator, closed by `>>>>>>> REPLACE`. Only blank lines may appear
+between blocks, and any line that merely *starts with* `<<<<<<<`, `=======` or
+`>>>>>>>` without matching a delimiter exactly aborts the call with a
+line-numbered error (`Line N: malformed SEARCH/REPLACE delimiter '...'`).
+Falls back to whitespace normalization and fuzzy matching when the exact text
+doesn't match. Each match must be unique: if the text (exact, normalised, or a
+near-identical fuzzy window) occurs more than once, the edit fails and asks for
+more context. Fuzzy matching is skipped for very large SEARCH-block/file
+combinations. Blocks must not overlap, non-UTF-8 files are refused, and each
+line keeps its original LF/CRLF ending (see [HASHEDIT.md](HASHEDIT.md) §15.5).
+
+Every block is parsed and validated before anything is written: on any error
+(parse, match, validation) the file is left untouched and the error begins with
+`No changes were applied to '<path>': `, matching `edit_patch`. `Applied N
+edit(s)` is therefore always the number of blocks in the call.
 
 ```
 edit_system = "similarity"

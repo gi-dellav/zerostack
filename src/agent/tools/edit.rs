@@ -50,13 +50,20 @@ fn is_delimiter_like(trimmed: &str) -> bool {
         || trimmed.starts_with(">>>>>>>")
 }
 
+/// Prefix an error from the prepare phase (read, parse, match, validate,
+/// apply) so it is clear that nothing was written, mirroring `edit_patch`.
+fn no_changes(path: &str, err: ToolError) -> ToolError {
+    let ToolError::Msg(msg) = err;
+    ToolError::Msg(format!("No changes were applied to '{path}': {msg}"))
+}
+
 fn malformed_delimiter_error(line_num: usize, trimmed: &str, expected: &str) -> ToolError {
     ToolError::Msg(format!(
         "Line {line_num}: malformed SEARCH/REPLACE delimiter '{trimmed}'. Expected {expected}."
     ))
 }
 
-fn parse_blocks(raw: &str) -> Result<Vec<EditBlock>, ToolError> {
+pub(crate) fn parse_blocks(raw: &str) -> Result<Vec<EditBlock>, ToolError> {
     let has_delimiter = raw.lines().any(|line| {
         let trimmed = line.trim();
         trimmed == "<<<<<<< SEARCH" || is_delimiter_like(trimmed)
@@ -823,16 +830,21 @@ impl Tool for EditTool {
         );
         let coaching = check_perm_path(&self.permission, &self.ask_tx, "edit", &path).await?;
 
-        let bytes = tokio::fs::read(&path).await?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| no_changes(&path, e.into()))?;
         // Refuse non-UTF-8 files (like the read tool does): a lossy decode
         // followed by a whole-file rewrite would turn every invalid byte
         // into U+FFFD.
         let raw = String::from_utf8(bytes).map_err(|e| {
-            ToolError::Msg(format!(
-                "'{}' is not valid UTF-8 (invalid byte at offset {}); the edit tool only edits UTF-8 text files and will not modify it.",
-                path,
-                e.utf8_error().valid_up_to()
-            ))
+            no_changes(
+                &path,
+                ToolError::Msg(format!(
+                    "'{}' is not valid UTF-8 (invalid byte at offset {}); the edit tool only edits UTF-8 text files and will not modify it.",
+                    path,
+                    e.utf8_error().valid_up_to()
+                )),
+            )
         })?;
         // Matching and hashedit CRCs work on LF-normalised text; offsets are
         // mapped back to `raw` when applying, so each line keeps its ending.
@@ -844,9 +856,15 @@ impl Tool for EditTool {
             let (p, b, c) = (path.clone(), block.clone(), content.clone());
             tokio::task::spawn_blocking(move || handle_similarity(&p, &b, &c))
                 .await
-                .map_err(|e| ToolError::Msg(format!("edit matching failed: {}", e)))??
+                .map_err(|e| {
+                    no_changes(
+                        &path,
+                        ToolError::Msg(format!("edit matching failed: {}", e)),
+                    )
+                })?
+                .map_err(|e| no_changes(&path, e))?
         } else if let (Some(file_crc), Some(edits)) = (&args.file_crc, &args.edits) {
-            handle_hashedit(&path, file_crc, edits, &content)?
+            handle_hashedit(&path, file_crc, edits, &content).map_err(|e| no_changes(&path, e))?
         } else if args.block.is_some() {
             // block was Some but empty or parse failed — handle_similarity already errored
             unreachable!()
@@ -858,8 +876,8 @@ impl Tool for EditTool {
         };
 
         let edit_count = reps.len();
-        validate_replacements(&content, &mut reps)?;
-        let output = apply_replacements(&raw, &content, &reps)?;
+        validate_replacements(&content, &mut reps).map_err(|e| no_changes(&path, e))?;
+        let output = apply_replacements(&raw, &content, &reps).map_err(|e| no_changes(&path, e))?;
 
         crate::fs::atomic_write(&path, &output).await?;
         crate::agent::tools::untrack_read_path(&path);

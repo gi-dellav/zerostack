@@ -1066,6 +1066,144 @@ GAMMA
 }
 
 #[tokio::test]
+async fn test_sim_nested_opening_delimiter_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("nested_opener.txt");
+    let original = "alpha\nbeta\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = "<<<<<<< SEARCH\nalpha\n<<<<<<< SEARCH\nbeta\n=======\nBETA\n>>>>>>> REPLACE";
+    let err = sim_edit(tmp.path(), block).await.unwrap_err();
+    assert!(
+        err.contains("nested SEARCH/REPLACE block detected"),
+        "{err}"
+    );
+    assert!(err.contains("Line 3"), "{err}");
+    assert!(err.starts_with("No changes were applied to"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_unclosed_block_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("unclosed_block.txt");
+    let original = "alpha\nbeta\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = format!(
+        "{}<<<<<<< SEARCH\nbeta\n=======\nBETA",
+        sr("alpha", "ALPHA")
+    );
+    let err = sim_edit(tmp.path(), &block).await.unwrap_err();
+    assert!(err.contains("Unclosed SEARCH/REPLACE block"), "{err}");
+    assert!(err.starts_with("No changes were applied to"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_stray_delimiter_between_blocks_rejects_whole_call() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    for stray in ["=======", ">>>>>>> REPLACE"] {
+        let tmp = TempFile::new(&format!(
+            "stray_{}.txt",
+            stray.trim_matches(|c: char| !c.is_ascii_alphabetic())
+        ));
+        let original = "alpha\nbeta\n";
+        std::fs::write(tmp.path(), original).unwrap();
+        let block = format!(
+            "{}\n{stray}\n\n{}",
+            sr("alpha", "ALPHA"),
+            sr("beta", "BETA")
+        );
+        let err = sim_edit(tmp.path(), &block).await.unwrap_err();
+        assert!(err.contains(stray), "unexpected error: {err}");
+        assert!(err.contains("Line 7"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn test_sim_only_malformed_delimiter_errors_as_malformed_not_missing() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("only_malformed.txt");
+    let original = "alpha\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = "<<<<<<< SEARCH>\nalpha\n=======\nALPHA\n>>>>>>> REPLACE";
+    let err = sim_edit(tmp.path(), block).await.unwrap_err();
+    assert!(err.contains("malformed SEARCH/REPLACE delimiter"), "{err}");
+    assert!(!err.contains("No SEARCH/REPLACE blocks found"), "{err}");
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn test_sim_prepare_errors_say_no_changes_were_applied() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("no_changes_prefix.txt");
+    let original = "alpha\nbeta\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let cases = [
+        // malformed delimiter
+        "<<<<<<< SEARCH>\nalpha\n=======\nALPHA\n>>>>>>> REPLACE",
+        // search text not found
+        "<<<<<<< SEARCH\nmissing\n=======\nALPHA\n>>>>>>> REPLACE",
+        // nothing that looks like a block
+        "just some text",
+    ];
+    for block in cases {
+        let err = sim_edit(tmp.path(), block).await.unwrap_err();
+        assert!(
+            err.starts_with(&format!("No changes were applied to '{}': ", tmp.path())),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn test_sim_overlapping_blocks_say_no_changes_were_applied() {
+    let _edit_guard = serialize_edit_system(EditSystem::Similarity);
+    let tmp = TempFile::new("overlap_no_changes_prefix.txt");
+    let original = "alpha\nbeta\ngamma\n";
+    std::fs::write(tmp.path(), original).unwrap();
+    let block = format!(
+        "{}{}",
+        sr("alpha\nbeta", "ALPHA\nBETA"),
+        sr("beta\ngamma", "BETA\nGAMMA")
+    );
+    let err = sim_edit(tmp.path(), &block).await.unwrap_err();
+    assert!(err.contains("overlap"), "{err}");
+    assert!(
+        err.starts_with(&format!("No changes were applied to '{}': ", tmp.path())),
+        "unexpected error: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), original);
+}
+
+#[test]
+fn test_parse_blocks_returns_every_block() {
+    let raw = format!(
+        "{}{}{}",
+        sr("alpha", "ALPHA"),
+        sr("beta", "BETA"),
+        sr("gamma", "GAMMA")
+    );
+    let blocks = edit::parse_blocks(&raw).unwrap();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[1].search, "beta");
+    assert_eq!(blocks[1].replace, "BETA");
+}
+
+#[test]
+fn test_parse_blocks_rejects_malformed_block_among_valid() {
+    let raw = format!(
+        "{}<<<<<<< SEARCH>\nbeta\n=======\nBETA\n>>>>>>> REPLACE\n{}",
+        sr("alpha", "ALPHA"),
+        sr("gamma", "GAMMA")
+    );
+    let err = edit::parse_blocks(&raw).unwrap_err().to_string();
+    assert!(err.contains("malformed SEARCH/REPLACE delimiter"), "{err}");
+    assert!(err.contains("<<<<<<< SEARCH>"), "{err}");
+}
+
+#[tokio::test]
 async fn test_sim_valid_three_block_call_is_atomic() {
     let _edit_guard = serialize_edit_system(EditSystem::Similarity);
     let tmp = TempFile::new("valid_three_blocks.txt");
