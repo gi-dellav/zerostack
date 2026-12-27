@@ -63,6 +63,7 @@ zerostack --logout chatgpt                 # revoke and delete the sign-in
 - [OpenCode Zen / Go](providers/OpencodeZenGo.md)
 - [OpenLLM](providers/OpenLLM.md)
 - [Opper](providers/Opper.md)
+- [Scrokroad](providers/Scrokroad.md)
 - [Standard Compute](providers/StandardCompute.md)
 - [TrustedRouter](providers/TrustedRouter.md)
 
