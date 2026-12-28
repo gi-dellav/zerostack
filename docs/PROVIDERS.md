@@ -57,6 +57,7 @@ zerostack --logout chatgpt                 # revoke and delete the sign-in
 
 - [API Route](providers/ApiRoute.md)
 - [Cheaper Inference](providers/CheaperInference.md)
+- [Flatkey](providers/Flatkey.md)
 - [HopBase](providers/HopBase.md)
 - [MartLLM](providers/MartLLM.md)
 - [MiniMax](providers/Minimax.md)
