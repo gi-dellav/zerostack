@@ -5,8 +5,8 @@ description: "Use MartLLM models with zerostack through an OpenAI-compatible cus
 # MartLLM
 
 [MartLLM](https://martllm.com) is a paid OpenAI-compatible LLM gateway. One prepaid
-API key gives access to chat models from several labs (DeepSeek, Anthropic,
-OpenAI, Google, Qwen and others). Use zerostack's custom provider configuration
+API key gives access to chat models from several labs (DeepSeek, Google, Qwen,
+Moonshot AI, Z.ai and others). Use zerostack's custom provider configuration
 to connect to its Chat Completions endpoint.
 
 ## Credentials
@@ -58,7 +58,7 @@ curl https://api.martllm.com/v1/models
 ```
 
 Use a returned ID unchanged with `--model`, for example
-`deepseek/deepseek-v4.1-flash` or `anthropic/claude-sonnet-4.6`. Current
+`deepseek/deepseek-v4.1-flash` or `google/gemini-3.8-flash`. Current
 per-model prices are listed at https://martllm.com/models.
 
 The listing reports OpenRouter-style `context_length` and `pricing` fields, so
@@ -70,11 +70,11 @@ value.
 An optional quick model gives a second route a short name:
 
 ```toml
-[quick_models.uberllm-sonnet]
+[quick_models.uberllm-gemini]
 provider = "uberllm"
-model = "anthropic/claude-sonnet-4.6"
+model = "google/gemini-3.8-flash"
 ```
 
-Select it with `zerostack --quick-model uberllm-sonnet`.
+Select it with `zerostack --quick-model uberllm-gemini`.
 
 Docs: https://martllm.com/docs/quickstart
