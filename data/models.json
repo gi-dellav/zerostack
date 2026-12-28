@@ -92,6 +92,13 @@
       "output_price": 20
     },
     {
+      "id": "claude-opus-5-6",
+      "name": "Claude Opus 5.6",
+      "context": 1000000,
+      "input_price": 4,
+      "output_price": 20
+    },
+    {
       "id": "claude-sonnet-4-6",
       "name": "Claude Sonnet 4.6",
       "context": 1000000,
@@ -108,6 +115,13 @@
     {
       "id": "claude-sonnet-5-5",
       "name": "Claude Sonnet 5.5",
+      "context": 1000000,
+      "input_price": 2,
+      "output_price": 10
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "name": "Claude Sonnet 5.6",
       "context": 1000000,
       "input_price": 2,
       "output_price": 10
@@ -478,7 +492,7 @@
       "name": "Gemini 3.5 Flash",
       "context": 1048576,
       "input_price": 1.5,
-      "output_price": 9
+      "output_price": 7.5
     },
     {
       "id": "gemini-3.5-flash-lite",
@@ -662,6 +676,11 @@
       "context": 1000000
     },
     {
+      "id": "anthropic/claude-opus-5.6",
+      "name": "Claude Opus 5.6",
+      "context": 1000000
+    },
+    {
       "id": "anthropic/claude-sonnet-4.5",
       "name": "Claude Sonnet 4.5 (latest)",
       "context": 1000000
@@ -679,6 +698,11 @@
     {
       "id": "anthropic/claude-sonnet-5.5",
       "name": "Claude Sonnet 5.5",
+      "context": 1000000
+    },
+    {
+      "id": "anthropic/claude-sonnet-5.6",
+      "name": "Claude Sonnet 5.6",
       "context": 1000000
     },
     {
@@ -714,6 +738,11 @@
     {
       "id": "deepseek/deepseek-v3.2-exp",
       "name": "DeepSeek-V3.2-Exp",
+      "context": 163840
+    },
+    {
+      "id": "deepseek/deepseek-v3.2:tee",
+      "name": "DeepSeek V3.2 (TEE)",
       "context": 163840
     },
     {
@@ -1052,6 +1081,11 @@
       "context": 131072
     },
     {
+      "id": "mistralai/mistral-nemo:tee",
+      "name": "Mistral Nemo (TEE)",
+      "context": 131072
+    },
+    {
       "id": "mistralai/mistral-small-24b-instruct-2501",
       "name": "Mistral Small 3",
       "context": 32768
@@ -1107,8 +1141,13 @@
       "context": 1048576
     },
     {
-      "id": "moonshotai/kimi-k3:tee",
-      "name": "Kimi K3 (TEE)",
+      "id": "moonshotai/kimi-k3.1-pro:tee",
+      "name": "Kimi K3.1 Pro (TEE)",
+      "context": 1048576
+    },
+    {
+      "id": "moonshotai/kimi-k3.2-flash",
+      "name": "Kimi K3.2 Flash",
       "context": 1048576
     },
     {
@@ -1362,6 +1401,11 @@
       "context": 131072
     },
     {
+      "id": "openai/gpt-oss-120b:tee",
+      "name": "gpt-oss-120b (TEE)",
+      "context": 131072
+    },
+    {
       "id": "openai/gpt-oss-20b",
       "name": "GPT OSS 20B",
       "context": 131072
@@ -1412,6 +1456,11 @@
       "context": 262144
     },
     {
+      "id": "qwen/qwen3-30b-a3b-instruct-2507:tee",
+      "name": "Qwen3 30B A3B Instruct 2507 (TEE)",
+      "context": 262144
+    },
+    {
       "id": "qwen/qwen3-32b",
       "name": "Qwen3 32B",
       "context": 131072
@@ -1437,6 +1486,11 @@
       "context": 262144
     },
     {
+      "id": "qwen/qwen3-coder-next:tee",
+      "name": "Qwen3 Coder Next (TEE)",
+      "context": 262144
+    },
+    {
       "id": "qwen/qwen3-next-80b-a3b-instruct",
       "name": "Qwen3-Next 80B-A3B Instruct",
       "context": 262144
@@ -1449,6 +1503,11 @@
     {
       "id": "qwen/qwen3-vl-30b-a3b-instruct",
       "name": "Qwen3 VL 30B A3B Instruct",
+      "context": 262144
+    },
+    {
+      "id": "qwen/qwen3-vl-30b-a3b-instruct:tee",
+      "name": "Qwen3 VL 30B A3B Instruct (TEE)",
       "context": 262144
     },
     {
@@ -1811,7 +1870,7 @@
     },
     {
       "id": "hy4-flash",
-      "name": "Hy4 flash",
+      "name": "Hy4.1 flash",
       "context": 1048576,
       "input_price": 0.07,
       "output_price": 0.281
@@ -1843,6 +1902,13 @@
       "context": 1048576,
       "input_price": 4,
       "output_price": 20
+    },
+    {
+      "id": "kimi-k3.2-flash",
+      "name": "Kimi K3.2 Flash",
+      "context": 1048576,
+      "input_price": 0.3,
+      "output_price": 1.2
     },
     {
       "id": "longcat-2.5",
@@ -1929,11 +1995,18 @@
       "output_price": 2.7
     },
     {
-      "id": "subq-savant-1.4-free",
-      "name": "SubQ Savant 1.4 Free",
+      "id": "subq-savant-1.4",
+      "name": "SubQ Savant 1.4",
       "context": 4194304,
-      "input_price": 0,
-      "output_price": 0
+      "input_price": 0.1,
+      "output_price": 0.5
+    },
+    {
+      "id": "subq-savant-1.5",
+      "name": "SubQ Savant 1.5",
+      "context": 4194304,
+      "input_price": 0.1,
+      "output_price": 0.5
     }
   ],
   "opencode-zen": [
@@ -2029,6 +2102,13 @@
       "output_price": 20
     },
     {
+      "id": "claude-opus-5-6",
+      "name": "Claude Opus 5.6",
+      "context": 1000000,
+      "input_price": 4,
+      "output_price": 20
+    },
+    {
       "id": "claude-sonnet-4-6",
       "name": "Claude Sonnet 4.6",
       "context": 1000000,
@@ -2045,6 +2125,13 @@
     {
       "id": "claude-sonnet-5-5",
       "name": "Claude Sonnet 5.5",
+      "context": 1000000,
+      "input_price": 2,
+      "output_price": 10
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "name": "Claude Sonnet 5.6",
       "context": 1000000,
       "input_price": 2,
       "output_price": 10
@@ -2338,7 +2425,7 @@
     },
     {
       "id": "hy4-flash-free",
-      "name": "Hy4 flash Free",
+      "name": "Hy4.1 flash Free",
       "context": 1048576,
       "input_price": 0,
       "output_price": 0
@@ -2512,11 +2599,18 @@
       "output_price": 0.382
     },
     {
-      "id": "subq-savant-1.4-free",
-      "name": "SubQ Savant 1.4 Free",
+      "id": "subq-savant-1.4",
+      "name": "SubQ Savant 1.4",
       "context": 4194304,
-      "input_price": 0,
-      "output_price": 0
+      "input_price": 0.1,
+      "output_price": 0.5
+    },
+    {
+      "id": "subq-savant-1.5",
+      "name": "SubQ Savant 1.5",
+      "context": 4194304,
+      "input_price": 0.1,
+      "output_price": 0.5
     }
   ]
 }
