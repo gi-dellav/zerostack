@@ -22,7 +22,9 @@ use crate::event::AgentEvent;
 use crate::provider::AnyAgent;
 use crate::retry::RetryConfig;
 use crate::session::{MessageRole, Session};
-use crate::tests::fake_model::{FakeModel, history_at, text_turns};
+use crate::tests::fake_model::{
+    FakeModel, MockCompletionModel, MockStreamEvent, history_at, text_turns,
+};
 use crate::tests::runner_usage_tests::CountTool;
 
 // --- the predicate -------------------------------------------------------
@@ -135,6 +137,70 @@ async fn fake_toolcall_text_is_reprompted_not_shipped_as_the_answer() {
     match events.last() {
         Some(AgentEvent::Done { response, .. }) => assert_eq!(response.as_str(), "done"),
         other => panic!("expected Done with the real answer, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fake_toolcall_recovers_to_one_native_call_before_first_done() {
+    let _guard = crate::tests::fake_model::run_print_guard::acquire();
+
+    for starts_with_fake_call in [false, true] {
+        let mut turns = Vec::new();
+        if starts_with_fake_call {
+            turns.push(vec![
+                MockStreamEvent::text("\n\n[ToolCall]: count".to_string()),
+                MockStreamEvent::final_response_with_default_usage(),
+            ]);
+        }
+        turns.extend([
+            vec![
+                MockStreamEvent::tool_call("call-1", "count", serde_json::json!({})),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                MockStreamEvent::text("done".to_string()),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+        ]);
+
+        let model = MockCompletionModel::from_stream_turns(turns);
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let events = run_agent(model.clone(), tool_calls.clone()).await;
+        let tool_events: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. }
+                )
+            })
+            .collect();
+        let [
+            AgentEvent::ToolCall { call_id, name, .. },
+            AgentEvent::ToolResult {
+                call_id: result_id,
+                name: result_name,
+                output,
+            },
+        ] = tool_events.as_slice()
+        else {
+            panic!("expected one native call and result before the terminal event: {events:?}");
+        };
+        assert_eq!(name.as_str(), "count");
+        assert_eq!(result_name, name);
+        assert_eq!(result_id, call_id);
+        assert!(
+            output.contains("counted"),
+            "unexpected tool result: {output}"
+        );
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            model.requests().len(),
+            2 + usize::from(starts_with_fake_call)
+        );
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Done { response, .. }) if response.as_str() == "done")
+        );
     }
 }
 
