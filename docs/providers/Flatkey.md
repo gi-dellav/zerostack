@@ -4,10 +4,10 @@ description: "Use Flatkey models with zerostack through an OpenAI-compatible cus
 
 # Flatkey
 
-[Flatkey](https://flatkey.ai) is an OpenAI-compatible LLM gateway. One API key
-gives access to models from several labs, for example DeepSeek, Kimi, GLM,
-Qwen and MiniMax. Use zerostack's custom provider configuration to connect to
-its Chat Completions endpoint.
+[Flatkey](https://flatkey.ai) is an AI infrastructure platform with one API key
+for image (Nano Banana 3, GPT Image), video (Seedance, Kling) and text models.
+zerostack uses the text models: its custom provider configuration connects to
+Flatkey's OpenAI-compatible Chat Completions endpoint.
 
 ## Credentials
 
