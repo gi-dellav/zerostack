@@ -152,7 +152,7 @@ reproducing code; focus on structure, relationships, and rationale.
 ## Key Types
 - `AnyAgent` / `AnyClient` — type-erased agent and LLM client
 - `Session` — conversation state, messages, tokens, compactions
-- `ContextFiles` — loaded AGENTS.md, ARCHITECTURE.md, prompts, themes
+- `ContextFiles` — loaded AGENTS.md, ARCHITECTURE.md, prompts (including optional `system.md` base-prompt override), themes
 
 ## Control Flow
 1. CLI args parsed → config loaded → context files discovered

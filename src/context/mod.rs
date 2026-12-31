@@ -93,6 +93,8 @@ pub(crate) fn copy_embedded_to(embedded: &Dir, dest: &Path) -> anyhow::Result<us
 pub struct ContextFiles {
     pub agents: Option<String>,
     pub prompts: HashMap<String, String>,
+    /// Reserved `system.md` prompt override for the base system prompt.
+    pub system_prompt: Option<String>,
     pub current_prompt: Option<String>,
     pub current_prompt_name: Option<String>,
     /// Extra prompts dirs (`--prompts-dir` / `ZS_PROMPTS_DIR`), preserved so
@@ -118,7 +120,9 @@ impl ContextFiles {
         {
             self.architecture = walk_context_files().1;
         }
-        self.prompts = prompts::load_with_extra(&self.extra_prompts_dirs);
+        let mut prompt_map = prompts::load_with_extra(&self.extra_prompts_dirs);
+        self.system_prompt = prompt_map.remove("system");
+        self.prompts = prompt_map;
         if let Some(name) = &self.current_prompt_name {
             self.current_prompt = self.prompts.get(name).cloned();
         }
@@ -161,7 +165,8 @@ pub fn load_with_prompts_dirs(
     let architecture = arch_candidate;
     #[cfg(not(feature = "archmd"))]
     let _ = arch_candidate;
-    let prompt_map = prompts::load_with_extra(extra_prompts_dirs);
+    let mut prompt_map = prompts::load_with_extra(extra_prompts_dirs);
+    let system_prompt = prompt_map.remove("system");
     let theme_map = themes::load();
     let theme_name = crate::session::storage::load_theme_name();
     #[cfg(feature = "memory")]
@@ -169,6 +174,7 @@ pub fn load_with_prompts_dirs(
     ContextFiles {
         agents,
         prompts: prompt_map,
+        system_prompt,
         current_prompt: None,
         current_prompt_name: None,
         extra_prompts_dirs: extra_prompts_dirs.to_vec(),
