@@ -56,6 +56,7 @@ zerostack --logout chatgpt                 # revoke and delete the sign-in
 ## Provider Recipes
 
 - [API Route](providers/ApiRoute.md)
+- [Atlas Cloud](providers/AtlasCloud.md)
 - [Cheaper Inference](providers/CheaperInference.md)
 - [HopBase](providers/HopBase.md)
 - [MartLLM](providers/MartLLM.md)
